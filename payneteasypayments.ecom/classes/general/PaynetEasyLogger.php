@@ -243,6 +243,10 @@ class PaynetEasyLogger
         if (!is_dir($logDirectory)) {
             mkdir($logDirectory, 0777, true);
         }
+        // Block web access to the log files
+        if (!file_exists($logDirectory . '/.htaccess')) {
+            file_put_contents($logDirectory . '/.htaccess', "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nOrder allow,deny\nDeny from all\n</IfModule>\n");
+        }
     }
     
     

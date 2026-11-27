@@ -24,23 +24,26 @@ $bxRequired = '22.300.200';
 $bxCurrent = SM_VERSION;
 $bxCheck = version_compare($bxCurrent, $bxRequired, '>=') ? 'success': 'warning';
 
+// The debug actions change or download data: they are accepted only as POST,
+// from an admin, with the session id check
 if (
-    $_SERVER['REQUEST_METHOD'] === 'GET'
-    && isset($_GET['paynet'])
+    $_SERVER['REQUEST_METHOD'] === 'POST'
+    && isset($_POST['paynet'])
+    && $USER->IsAdmin()
     && check_bitrix_sessid()
 ) {
-    if (isset($_GET['paynet']) && $_GET['paynet'] === 'delete') {
+    if ($_POST['paynet'] === 'delete') {
         LocalRedirect('/bitrix/admin/partner_modules.php', true);
     }
 
-    if (isset($_GET['paynet']) && $_GET['paynet'] === 'report') {
+    if ($_POST['paynet'] === 'report') {
         $debug->spReport();
-        LocalRedirect(str_replace(['&paynet=report', '&' . bitrix_sessid_get()], '', $_SERVER['REQUEST_URI']), true);
+        LocalRedirect($_SERVER['REQUEST_URI'], true);
     }
 
-    if (isset($_GET['paynet']) && $_GET['paynet'] === 'clear') {
+    if ($_POST['paynet'] === 'clear') {
         $debug->spClear();
-        LocalRedirect(str_replace(['&paynet=clear', '&' . bitrix_sessid_get()], '', $_SERVER['REQUEST_URI']), true);
+        LocalRedirect($_SERVER['REQUEST_URI'], true);
     }
 }
 ?>
@@ -139,15 +142,24 @@ b.required {
                                 <div class="debug-spoiler">
                                     <br>
                                     <div>
-                                    <a class="btn-mimik blue" href="/bitrix/admin/settings.php?lang=ru&mid=payneteasypayments.ecom&paynet=report&<?= bitrix_sessid_get() ?>" download>Скачать отчет</a>
+                                    <form method="post" action="/bitrix/admin/settings.php?lang=ru&mid=payneteasypayments.ecom">
+                                        <?= bitrix_sessid_post() ?>
+                                        <button type="submit" name="paynet" value="report" class="btn-mimik blue">Скачать отчет</button>
+                                    </form>
                                     <p>Сохранить отчет по состоянию модуля для передачи службе поддержки модуля</p>
                                 </div>
                                 <div>
-                                    <a class="btn-mimik blue" href="/bitrix/admin/settings.php?lang=ru&mid=payneteasypayments.ecom&paynet=clear&<?= bitrix_sessid_get() ?>">Очистить логи</a>
+                                    <form method="post" action="/bitrix/admin/settings.php?lang=ru&mid=payneteasypayments.ecom">
+                                        <?= bitrix_sessid_post() ?>
+                                        <button type="submit" name="paynet" value="clear" class="btn-mimik blue">Очистить логи</button>
+                                    </form>
                                     <p>Очистить лог-файлы, перед повторением ошибки</p>
                                 </div>
                                 <div>
-                                    <a class="btn-mimik red" href="/bitrix/admin/settings.php?lang=ru&mid=payneteasypayments.ecom&paynet=delete&<?= bitrix_sessid_get() ?>">Переустановить модуль</a>
+                                    <form method="post" action="/bitrix/admin/settings.php?lang=ru&mid=payneteasypayments.ecom">
+                                        <?= bitrix_sessid_post() ?>
+                                        <button type="submit" name="paynet" value="delete" class="btn-mimik red">Переустановить модуль</button>
+                                    </form>
                                     <p>Перейти на страницу управления модулями из Маркетплейса, где можно будет удалить и установить модуль снова.</p>
                                 </div>
                             </div>

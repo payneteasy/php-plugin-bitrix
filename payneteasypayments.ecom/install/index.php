@@ -223,11 +223,16 @@ class payneteasypayments_ecom extends CModule
             $string .= 'data is empty';
         }
 
-        if (!file_exists($_SERVER['DOCUMENT_ROOT'] . BX_ROOT . "/modules/payneteasypayments.ecom/logs")) {
-            mkdir($_SERVER['DOCUMENT_ROOT'] . BX_ROOT . "/modules/payneteasypayments.ecom/logs", 0755, true);
+        $logDir = $_SERVER['DOCUMENT_ROOT'] . BX_ROOT . "/modules/payneteasypayments.ecom/logs";
+        if (!file_exists($logDir)) {
+            mkdir($logDir, 0755, true);
+        }
+        // Block web access to the log files
+        if (!file_exists($logDir . '/.htaccess')) {
+            file_put_contents($logDir . '/.htaccess', "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nOrder allow,deny\nDeny from all\n</IfModule>\n");
         }
 
-        $logFile = $_SERVER['DOCUMENT_ROOT'] . BX_ROOT . "/modules/payneteasypayments.ecom/logs/install.log";
+        $logFile = $logDir . "/install.log";
         file_put_contents($logFile, $string . PHP_EOL, FILE_APPEND);
     }
 }

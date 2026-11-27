@@ -8,6 +8,14 @@ class paynetDebug {
     private $salePath;
     private $decline = 'default';
 
+    /**
+     * Field names that hold customer personal data or card data (ASCII, case-insensitive)
+     */
+    private const SENSITIVE_KEYS = 'first[-_ ]?name|last[-_ ]?name|middle[-_ ]?name|name|surname|holder|card[-_ ]?holder|'
+        . 'e-?mail|phone|mobile|tel|address|street|house|apartment|city|region|state|zip|postcode|postal[-_ ]?code|country|'
+        . 'birth[-_ ]?date|passport|inn|snils|'
+        . 'card[-_ ]?(?:no|num|number|pan)|pan|cvv2?|cvc2?|expir[a-z]*(?:[-_ ]?(?:month|year|date))?|exp[-_ ]?(?:month|year|date)';
+
     public function __construct() {
         // Clear static cache
         clearstatcache();
@@ -398,9 +406,20 @@ class paynetDebug {
                 'HTML' => true,
             ]);
         } else {
+            // The recipient is set in the module settings; it is empty by default, then nothing is sent
+            $to = trim((string)Option::get('payneteasypayments.ecom', 'LOG_SEND_EMAIL', ''));
+            if ($to === '' || preg_match('/[\r\n]/', $to)) {
+                echo \CAdminMessage::ShowMessage([
+                    'MESSAGE' => 'Отправка логов',
+                    'TYPE' => 'ERROR',
+                    'DETAILS' => 'Адрес получателя не задан в настройках модуля, отправка логов отменена',
+                    'HTML' => true,
+                ]);
+                return;
+            }
+
             $subject = "CMS-PLUGIN-REPORT";
             $message = '1C BITRIX';
-            $to = "it@пейнетизи.рф";
             try { $host = PaynetHandler::getSiteHost(); } catch (\Throwable $e) { $host = "localhost"; }
             $from = "noreply@{$host}";
 
@@ -415,7 +434,8 @@ class paynetDebug {
             if (!empty($logs)) {
                 foreach ($logs as $log) {
                     $message .= PHP_EOL . $log . PHP_EOL;
-                    $message .= file_get_contents($logsPath . DIRECTORY_SEPARATOR . $log);
+                    // Logs contain customer data: it is removed before the text leaves the site
+                    $message .= $this->maskPersonalData((string)file_get_contents($logsPath . DIRECTORY_SEPARATOR . $log));
                 }
             }
 
@@ -453,5 +473,37 @@ class paynetDebug {
                 file_put_contents($logsPath . DIRECTORY_SEPARATOR . $log, '');
             }
         }
+    }
+
+    /**
+     * Replaces customer personal data and card fields in a log text with marks.
+     *
+     * @param string $text Log text
+     * @return string
+     */
+    private function maskPersonalData(string $text): string
+    {
+        $keys = self::SENSITIVE_KEYS;
+
+        // JSON fields: "name": "value", "card-no": 4111..., the value is replaced in full
+        $text = preg_replace(
+            '/("(?:' . $keys . ')"\s*:\s*)(?:"(?:[^"\\\\]|\\\\.)*"|[^",}\]\s]+)/i',
+            '$1"***"',
+            $text
+        );
+
+        // Form or plain text fields: name=value, email: value
+        $text = preg_replace(
+            '/\b((?:' . $keys . ')\s*[=:]\s*)[^\s&,;"}]+/i',
+            '$1***',
+            $text
+        );
+
+        // E-mail addresses, phone numbers and card numbers that appear in free text
+        $text = preg_replace('/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/', '[email]', $text);
+        $text = preg_replace('/\+\d[\d\s\-()]{8,}\d/', '[phone]', $text);
+        $text = preg_replace('/\b(?:\d[ -]?){12,18}\d\b/', '[card]', $text);
+
+        return (string)$text;
     }
 }

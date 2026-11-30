@@ -303,7 +303,7 @@ class PaynetEasyLogger
         $dataKeys = ['client_id', 'client_secret', 'login', 'pass'];
         foreach ($dataKeys as $key) {
             if (isset($context['data'][$key])) {
-                $context['data'][$key] = md5($context['data'][$key]);
+                $context['data'][$key] = self::maskValue($context['data'][$key]);
             }
         }
 
@@ -319,10 +319,10 @@ class PaynetEasyLogger
         if (isset($context['headers'])) {
             foreach ($context['headers'] as $key => $header) {
                 if (strpos($header, 'X-IBM-Client-Id: ') === 0) {
-                    $context['headers'][$key] = 'X-IBM-Client-Id: ' . md5(substr($header, strlen('X-IBM-Client-Id: ')));
+                    $context['headers'][$key] = 'X-IBM-Client-Id: ' . self::maskValue(substr($header, strlen('X-IBM-Client-Id: ')));
                 } 
                 if (strpos($header, 'Merchant-Authorization: ') === 0) {
-                    $context['headers'][$key] = 'Merchant-Authorization: ' . md5(substr($header, strlen('Merchant-Authorization: ')));
+                    $context['headers'][$key] = 'Merchant-Authorization: cnt-' . (string) iconv_strlen(substr($header, strlen('Merchant-Authorization: ')));
                 } 
                 elseif (strpos($header, 'Authorization: ') === 0) {
                     $context['headers'][$key] = 'Authorization: cnt-' . (string) iconv_strlen(substr($header, strlen('Authorization: ')));
@@ -331,6 +331,21 @@ class PaynetEasyLogger
         }
 
         return $context;
+    }
+
+    /**
+     * Masks a value for the log: a hash of a short value can be reversed, so only
+     * the first two characters and the length are kept.
+     *
+     * @param mixed $value
+     *
+     * @return string
+     */
+    private static function maskValue($value): string
+    {
+        $value = is_scalar($value) ? (string) $value : '';
+
+        return mb_substr($value, 0, 2) . '***(' . mb_strlen($value) . ')';
     }
 
 }

@@ -232,7 +232,16 @@ class payneteasypayments_ecom extends CModule
             file_put_contents($logDir . '/.htaccess', "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nOrder allow,deny\nDeny from all\n</IfModule>\n");
         }
 
-        $logFile = $logDir . "/install.log";
+        // A PHP file that stops at once: it cannot be downloaded from the web
+        $logFile = $logDir . "/install.log.php";
+        if (!is_file($logFile) || filesize($logFile) === 0) {
+            $string = "<?php die(); ?>\n" . $string;
+        }
         file_put_contents($logFile, $string . PHP_EOL, FILE_APPEND);
+        foreach ((array)glob($logDir . '/*.log') as $old) {
+            if (is_file($old) && file_put_contents($old . '.php', "<?php die(); ?>\n" . file_get_contents($old), FILE_APPEND) !== false) {
+                @unlink($old);
+            }
+        }
     }
 }

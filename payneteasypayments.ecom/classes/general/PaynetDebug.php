@@ -298,7 +298,8 @@ class paynetDebug {
 
             $buff = [];
             foreach($files as $file) {
-                $buff["{$path}/{$file}"] = "<a href=\"{$path}/{$file}\" download class=\"\">{$file}</a>";
+                // The files cannot be opened from the web: the report button downloads them
+                $buff["{$path}/{$file}"] = htmlspecialcharsbx($file);
             }
 
             return $buff;
@@ -328,8 +329,8 @@ class paynetDebug {
             $string .= " {$method}";
         }
 
-        $logFile = $_SERVER['DOCUMENT_ROOT'] . BX_ROOT . "/modules/payneteasypayments.ecom/logs/debug.log";
-        file_put_contents($logFile, $string . PHP_EOL, FILE_APPEND);
+        $logFile = $_SERVER['DOCUMENT_ROOT'] . BX_ROOT . "/modules/payneteasypayments.ecom/logs/debug.log.php";
+        PaynetEasyLogger::appendProtected($logFile, $string . PHP_EOL);
     }
 
     /**
@@ -378,12 +379,15 @@ class paynetDebug {
         }
 
         $logPath = $_SERVER['DOCUMENT_ROOT'] . BX_ROOT . '/modules/payneteasypayments.ecom/logs';
-        $logs = array_diff(scandir($logPath), ['.','..']);
+        PaynetEasyLogger::protectOldLogs($logPath);
+        // Only the log files: not .htaccess or other service files
+        $logs = array_filter(array_diff(scandir($logPath), ['.','..']), function ($name) { return substr($name, -8) === '.log.php'; });
 
         if (!empty($logs)) {
             foreach($logs as $log) {
                 // Logs contain customer data: the report gets them masked
-                $buff .= PHP_EOL . $log . PHP_EOL . $this->maskPersonalData((string)file_get_contents($logPath . DIRECTORY_SEPARATOR . $log));
+                $text = str_replace(PaynetEasyLogger::LOG_GUARD, '', (string)file_get_contents($logPath . DIRECTORY_SEPARATOR . $log));
+                $buff .= PHP_EOL . $log . PHP_EOL . $this->maskPersonalData($text);
             }
         }
 
@@ -398,9 +402,11 @@ class paynetDebug {
     public function spClear(): void
     {
         $logsPath = $_SERVER['DOCUMENT_ROOT'] . BX_ROOT . '/modules/payneteasypayments.ecom/logs';
-        $logs = array_diff(scandir($logsPath), ['.','..']);
+        PaynetEasyLogger::protectOldLogs($logsPath);
+        $logs = array_filter(array_diff(scandir($logsPath), ['.','..']), function ($name) { return substr($name, -8) === '.log.php'; });
         if (!empty($logs)) {
             foreach ($logs as $log) {
+                // An empty file gets the guard line again with the next record
                 file_put_contents($logsPath . DIRECTORY_SEPARATOR . $log, '');
             }
         }

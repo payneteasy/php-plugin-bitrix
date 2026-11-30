@@ -5,6 +5,7 @@
 use Bitrix\Sale\Internals\BusinessValueTable;
 use Bitrix\Main\SiteTable;
 
+require_once 'classes/general/PaynetEasyLogger.php';
 require_once 'classes/general/PaynetDebug.php';
 
 if (!defined('B_PROLOG_INCLUDED') || B_PROLOG_INCLUDED !== true) {

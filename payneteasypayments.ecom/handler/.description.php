@@ -41,7 +41,7 @@ $data = [
             'GROUP' => Loc::getMessage('PAYNET_PAYMENT_GROUP'),
             'INPUT' => [
                 'TYPE' => 'Y/N',
-                'DEFAULT' => 'Y'
+                'DEFAULT' => 'N'
             ]
         ],
         'PAYNET_LOGIN' => [

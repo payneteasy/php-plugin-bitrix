@@ -223,11 +223,25 @@ class payneteasypayments_ecom extends CModule
             $string .= 'data is empty';
         }
 
-        if (!file_exists($_SERVER['DOCUMENT_ROOT'] . BX_ROOT . "/modules/payneteasypayments.ecom/logs")) {
-            mkdir($_SERVER['DOCUMENT_ROOT'] . BX_ROOT . "/modules/payneteasypayments.ecom/logs", 0755, true);
+        $logDir = $_SERVER['DOCUMENT_ROOT'] . BX_ROOT . "/modules/payneteasypayments.ecom/logs";
+        if (!file_exists($logDir)) {
+            mkdir($logDir, 0755, true);
+        }
+        // Block web access to the log files
+        if (!file_exists($logDir . '/.htaccess')) {
+            file_put_contents($logDir . '/.htaccess', "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nOrder allow,deny\nDeny from all\n</IfModule>\n");
         }
 
-        $logFile = $_SERVER['DOCUMENT_ROOT'] . BX_ROOT . "/modules/payneteasypayments.ecom/logs/install.log";
+        // A PHP file that stops at once: it cannot be downloaded from the web
+        $logFile = $logDir . "/install.log.php";
+        if (!is_file($logFile) || filesize($logFile) === 0) {
+            $string = "<?php die(); ?>\n" . $string;
+        }
         file_put_contents($logFile, $string . PHP_EOL, FILE_APPEND);
+        foreach ((array)glob($logDir . '/*.log') as $old) {
+            if (is_file($old) && file_put_contents($old . '.php', "<?php die(); ?>\n" . file_get_contents($old), FILE_APPEND) !== false) {
+                @unlink($old);
+            }
+        }
     }
 }

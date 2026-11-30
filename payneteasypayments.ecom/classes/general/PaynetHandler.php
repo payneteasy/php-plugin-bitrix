@@ -364,6 +364,32 @@ class PaynetHandler
                 ]);
 
                 $attemptStatus = trim((string)($attempt['status'] ?? ''));
+
+                // The gateway status must belong to this order before it is used:
+                // the merchant order id returned by the gateway is compared with the Bitrix order id
+                $merchantOrderId = null;
+                foreach (['merchant-order-id', 'client-orderid'] as $field) {
+                    if (isset($attempt[$field]) && trim((string)$attempt[$field]) !== '') {
+                        $merchantOrderId = trim((string)$attempt[$field]);
+                        break;
+                    }
+                }
+                if ($merchantOrderId !== null && $merchantOrderId !== (string)$orderId) {
+                    self::$logger->error(__FUNCTION__ . ' > gateway order does not match the order, attempt ignored', [
+                        'order_id' => $orderId,
+                        'paynet_order_id' => $row['paynet_order_id'],
+                    ]);
+                    continue;
+                }
+                // A paid status without a matching merchant order id is not trusted
+                if ($merchantOrderId === null && ($attemptStatus === 'approved' || $attemptStatus === 'refunded')) {
+                    self::$logger->error(__FUNCTION__ . ' > paid status without merchant order id, attempt ignored', [
+                        'order_id' => $orderId,
+                        'paynet_order_id' => $row['paynet_order_id'],
+                    ]);
+                    continue;
+                }
+
                 if ($attemptStatus === 'approved' || $attemptStatus === 'refunded') {
                     $response = $attempt;
                     $latest = null;

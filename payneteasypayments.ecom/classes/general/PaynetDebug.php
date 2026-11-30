@@ -8,6 +8,14 @@ class paynetDebug {
     private $salePath;
     private $decline = 'default';
 
+    /**
+     * Field names that hold customer personal data or card data (ASCII, case-insensitive)
+     */
+    private const SENSITIVE_KEYS = 'first[-_ ]?name|last[-_ ]?name|middle[-_ ]?name|name|surname|holder|card[-_ ]?holder|'
+        . 'e-?mail|phone|mobile|tel|address|street|house|apartment|city|region|state|zip|postcode|postal[-_ ]?code|country|'
+        . 'birth[-_ ]?date|passport|inn|snils|'
+        . 'card[-_ ]?(?:no|num|number|pan)|pan|cvv2?|cvc2?|expir[a-z]*(?:[-_ ]?(?:month|year|date))?|exp[-_ ]?(?:month|year|date)';
+
     public function __construct() {
         // Clear static cache
         clearstatcache();
@@ -290,7 +298,8 @@ class paynetDebug {
 
             $buff = [];
             foreach($files as $file) {
-                $buff["{$path}/{$file}"] = "<a href=\"{$path}/{$file}\" download class=\"\">{$file}</a>";
+                // The files cannot be opened from the web: the report button downloads them
+                $buff["{$path}/{$file}"] = htmlspecialcharsbx($file);
             }
 
             return $buff;
@@ -320,8 +329,8 @@ class paynetDebug {
             $string .= " {$method}";
         }
 
-        $logFile = $_SERVER['DOCUMENT_ROOT'] . BX_ROOT . "/modules/payneteasypayments.ecom/logs/debug.log";
-        file_put_contents($logFile, $string . PHP_EOL, FILE_APPEND);
+        $logFile = $_SERVER['DOCUMENT_ROOT'] . BX_ROOT . "/modules/payneteasypayments.ecom/logs/debug.log.php";
+        PaynetEasyLogger::appendProtected($logFile, $string . PHP_EOL);
     }
 
     /**
@@ -370,11 +379,15 @@ class paynetDebug {
         }
 
         $logPath = $_SERVER['DOCUMENT_ROOT'] . BX_ROOT . '/modules/payneteasypayments.ecom/logs';
-        $logs = array_diff(scandir($logPath), ['.','..']);
+        PaynetEasyLogger::protectOldLogs($logPath);
+        // Only the log files: not .htaccess or other service files
+        $logs = array_filter(array_diff(scandir($logPath), ['.','..']), function ($name) { return substr($name, -8) === '.log.php'; });
 
         if (!empty($logs)) {
             foreach($logs as $log) {
-                $buff .= PHP_EOL . $log . PHP_EOL . file_get_contents($logPath . DIRECTORY_SEPARATOR . $log);
+                // Logs contain customer data: the report gets them masked
+                $text = str_replace(PaynetEasyLogger::LOG_GUARD, '', (string)file_get_contents($logPath . DIRECTORY_SEPARATOR . $log));
+                $buff .= PHP_EOL . $log . PHP_EOL . $this->maskPersonalData($text);
             }
         }
 
@@ -386,72 +399,48 @@ class paynetDebug {
     /**
      * @return void
      */
-    public function spSend(): void
+    public function spClear(): void
     {
-        $lock = file_exists($_SERVER['DOCUMENT_ROOT'] . BX_ROOT . '/tmp/paynet.lock') ?
-                file_get_contents($_SERVER['DOCUMENT_ROOT'] . BX_ROOT . '/tmp/paynet.lock') : false;
-        if (($lock + 43200) > time()) {
-            echo \CAdminMessage::ShowMessage([
-                'MESSAGE' => 'Отправка логов',
-                'TYPE' => 'ERROR',
-                'DETAILS' => 'Повторно отправить логи можно будет через 12 часов с момента предыдущей отправки',
-                'HTML' => true,
-            ]);
-        } else {
-            $subject = "CMS-PLUGIN-REPORT";
-            $message = '1C BITRIX';
-            $to = "it@пейнетизи.рф";
-            try { $host = PaynetHandler::getSiteHost(); } catch (\Throwable $e) { $host = "localhost"; }
-            $from = "noreply@{$host}";
-
-            $headers = [
-                "From" => $from,
-                "Reply-To" => $from,
-                "Content-Type" => "text/html; charset=utf-8"
-            ];
-
-            $logsPath = $_SERVER['DOCUMENT_ROOT'] . BX_ROOT . '/modules/payneteasypayments.ecom/logs';
-            $logs = array_diff(scandir($logsPath), ['.','..']);
-            if (!empty($logs)) {
-                foreach ($logs as $log) {
-                    $message .= PHP_EOL . $log . PHP_EOL;
-                    $message .= file_get_contents($logsPath . DIRECTORY_SEPARATOR . $log);
-                }
-            }
-
-            // lock many sends
-            file_put_contents($_SERVER['DOCUMENT_ROOT'] . BX_ROOT . '/tmp/paynet.lock', time());
-
-            // Send the email
-            if(mail($to, $subject, $message, $headers)) {
-                echo \CAdminMessage::ShowMessage([
-                    'MESSAGE' => 'Отправка логов',
-                    'TYPE' => 'OK',
-                    'DETAILS' => 'Данные успешно отправлены',
-                    'HTML' => true,
-                ]);
-            } else {
-                echo \CAdminMessage::ShowMessage([
-                    'MESSAGE' => 'Отправка логов',
-                    'TYPE' => 'ERROR',
-                    'DETAILS' => 'На сайте есть ограничения на использование PHP функции mail(), письмо не удается отправить',
-                    'HTML' => true,
-                ]);
+        $logsPath = $_SERVER['DOCUMENT_ROOT'] . BX_ROOT . '/modules/payneteasypayments.ecom/logs';
+        PaynetEasyLogger::protectOldLogs($logsPath);
+        $logs = array_filter(array_diff(scandir($logsPath), ['.','..']), function ($name) { return substr($name, -8) === '.log.php'; });
+        if (!empty($logs)) {
+            foreach ($logs as $log) {
+                // An empty file gets the guard line again with the next record
+                file_put_contents($logsPath . DIRECTORY_SEPARATOR . $log, '');
             }
         }
     }
 
     /**
-     * @return void
+     * Replaces customer personal data and card fields in a log text with marks.
+     *
+     * @param string $text Log text
+     * @return string
      */
-    public function spClear(): void
+    private function maskPersonalData(string $text): string
     {
-        $logsPath = $_SERVER['DOCUMENT_ROOT'] . BX_ROOT . '/modules/payneteasypayments.ecom/logs';
-        $logs = array_diff(scandir($logsPath), ['.','..']);
-        if (!empty($logs)) {
-            foreach ($logs as $log) {
-                file_put_contents($logsPath . DIRECTORY_SEPARATOR . $log, '');
-            }
-        }
+        $keys = self::SENSITIVE_KEYS;
+
+        // JSON fields: "name": "value", "card-no": 4111..., the value is replaced in full
+        $text = preg_replace(
+            '/("(?:' . $keys . ')"\s*:\s*)(?:"(?:[^"\\\\]|\\\\.)*"|[^",}\]\s]+)/i',
+            '$1"***"',
+            $text
+        );
+
+        // Form or plain text fields: name=value, email: value
+        $text = preg_replace(
+            '/\b((?:' . $keys . ')\s*[=:]\s*)[^\s&,;"}]+/i',
+            '$1***',
+            $text
+        );
+
+        // E-mail addresses, phone numbers and card numbers that appear in free text
+        $text = preg_replace('/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/', '[email]', $text);
+        $text = preg_replace('/\+\d[\d\s\-()]{8,}\d/', '[phone]', $text);
+        $text = preg_replace('/\b(?:\d[ -]?){12,18}\d\b/', '[card]', $text);
+
+        return (string)$text;
     }
 }

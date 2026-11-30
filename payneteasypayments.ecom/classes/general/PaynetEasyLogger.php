@@ -11,6 +11,12 @@ class PaynetEasyLogger
     const LOG_LEVEL_ERROR = 'ERROR';
 
     /**
+     * First line of every log file: the files are PHP, so a web request to them
+     * runs this line and gets nothing, whatever the web server is (nginx ignores .htaccess)
+     */
+    const LOG_GUARD = "<?php die(); ?>\n";
+
+    /**
      * @var string The path to the log file.
      */
     private string $logFilePath;
@@ -145,13 +151,9 @@ class PaynetEasyLogger
      */
     public function writeToFile(string $message)
     {
-        if (empty($filePath)) {
-            $filePath = dirname(__DIR__, 2) . '/logs/payneteasy.log';
-        }
-        $this->logFilePath = $filePath;
+        $this->logFilePath = dirname(__DIR__, 2) . '/logs/payneteasy.log.php';
 
-        $result = file_put_contents($this->logFilePath, $message . PHP_EOL, FILE_APPEND);
-        if ($result === false) {
+        if (!self::appendProtected($this->logFilePath, $message . PHP_EOL)) {
             throw new PaynetEasyException('Не удалось выполнить запись в файл логирования.');
         }
     }
@@ -233,6 +235,45 @@ class PaynetEasyLogger
 
 
     /**
+     * Appends a text to a log file that starts with LOG_GUARD.
+     *
+     * @param string $file Path of the .php log file.
+     * @param string $text Text to append.
+     *
+     * @return bool
+     */
+    public static function appendProtected(string $file, string $text): bool
+    {
+        clearstatcache(true, $file);
+        if (!is_file($file) || filesize($file) === 0) {
+            $text = self::LOG_GUARD . $text;
+        }
+
+        return file_put_contents($file, $text, FILE_APPEND | LOCK_EX) !== false;
+    }
+
+    /**
+     * Moves the open *.log files of the directory into protected *.log.php files.
+     * Logs written by older versions of the module could be downloaded from the web.
+     *
+     * @param string $logDirectory
+     *
+     * @return void
+     */
+    public static function protectOldLogs(string $logDirectory): void
+    {
+        foreach ((array)glob(rtrim($logDirectory, '/') . '/*.log') as $old) {
+            if (!is_file($old)) {
+                continue;
+            }
+            $text = (string)file_get_contents($old);
+            if ($text === '' || self::appendProtected($old . '.php', $text)) {
+                @unlink($old);
+            }
+        }
+    }
+
+    /**
      * Create the log directory if it does not exist.
      *
      * @return void
@@ -241,8 +282,13 @@ class PaynetEasyLogger
     {
         $logDirectory = dirname($this->logFilePath);
         if (!is_dir($logDirectory)) {
-            mkdir($logDirectory, 0777, true);
+            mkdir($logDirectory, 0755, true);
         }
+        // Block web access to the log files
+        if (!file_exists($logDirectory . '/.htaccess')) {
+            file_put_contents($logDirectory . '/.htaccess', "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nOrder allow,deny\nDeny from all\n</IfModule>\n");
+        }
+        self::protectOldLogs($logDirectory);
     }
     
     
@@ -299,7 +345,7 @@ class PaynetEasyLogger
         $dataKeys = ['client_id', 'client_secret', 'login', 'pass'];
         foreach ($dataKeys as $key) {
             if (isset($context['data'][$key])) {
-                $context['data'][$key] = md5($context['data'][$key]);
+                $context['data'][$key] = self::maskValue($context['data'][$key]);
             }
         }
 
@@ -315,10 +361,10 @@ class PaynetEasyLogger
         if (isset($context['headers'])) {
             foreach ($context['headers'] as $key => $header) {
                 if (strpos($header, 'X-IBM-Client-Id: ') === 0) {
-                    $context['headers'][$key] = 'X-IBM-Client-Id: ' . md5(substr($header, strlen('X-IBM-Client-Id: ')));
+                    $context['headers'][$key] = 'X-IBM-Client-Id: ' . self::maskValue(substr($header, strlen('X-IBM-Client-Id: ')));
                 } 
                 if (strpos($header, 'Merchant-Authorization: ') === 0) {
-                    $context['headers'][$key] = 'Merchant-Authorization: ' . md5(substr($header, strlen('Merchant-Authorization: ')));
+                    $context['headers'][$key] = 'Merchant-Authorization: cnt-' . (string) iconv_strlen(substr($header, strlen('Merchant-Authorization: ')));
                 } 
                 elseif (strpos($header, 'Authorization: ') === 0) {
                     $context['headers'][$key] = 'Authorization: cnt-' . (string) iconv_strlen(substr($header, strlen('Authorization: ')));
@@ -327,6 +373,21 @@ class PaynetEasyLogger
         }
 
         return $context;
+    }
+
+    /**
+     * Masks a value for the log: a hash of a short value can be reversed, so only
+     * the first two characters and the length are kept.
+     *
+     * @param mixed $value
+     *
+     * @return string
+     */
+    private static function maskValue($value): string
+    {
+        $value = is_scalar($value) ? (string) $value : '';
+
+        return mb_substr($value, 0, 2) . '***(' . mb_strlen($value) . ')';
     }
 
 }

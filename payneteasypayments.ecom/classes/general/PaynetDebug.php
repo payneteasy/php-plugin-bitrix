@@ -382,83 +382,14 @@ class paynetDebug {
 
         if (!empty($logs)) {
             foreach($logs as $log) {
-                $buff .= PHP_EOL . $log . PHP_EOL . file_get_contents($logPath . DIRECTORY_SEPARATOR . $log);
+                // Logs contain customer data: the report gets them masked
+                $buff .= PHP_EOL . $log . PHP_EOL . $this->maskPersonalData((string)file_get_contents($logPath . DIRECTORY_SEPARATOR . $log));
             }
         }
 
         header('Content-Type: application/octet-stream');
         header('Content-Disposition: attachment; filename="paynet.report.' . $arModuleVersion['VERSION'] . '.log"');
         die($buff);
-    }
-
-    /**
-     * @return void
-     */
-    public function spSend(): void
-    {
-        $lock = file_exists($_SERVER['DOCUMENT_ROOT'] . BX_ROOT . '/tmp/paynet.lock') ?
-                file_get_contents($_SERVER['DOCUMENT_ROOT'] . BX_ROOT . '/tmp/paynet.lock') : false;
-        if (($lock + 43200) > time()) {
-            echo \CAdminMessage::ShowMessage([
-                'MESSAGE' => 'Отправка логов',
-                'TYPE' => 'ERROR',
-                'DETAILS' => 'Повторно отправить логи можно будет через 12 часов с момента предыдущей отправки',
-                'HTML' => true,
-            ]);
-        } else {
-            // The recipient is set in the module settings; it is empty by default, then nothing is sent
-            $to = trim((string)Option::get('payneteasypayments.ecom', 'LOG_SEND_EMAIL', ''));
-            if ($to === '' || preg_match('/[\r\n]/', $to)) {
-                echo \CAdminMessage::ShowMessage([
-                    'MESSAGE' => 'Отправка логов',
-                    'TYPE' => 'ERROR',
-                    'DETAILS' => 'Адрес получателя не задан в настройках модуля, отправка логов отменена',
-                    'HTML' => true,
-                ]);
-                return;
-            }
-
-            $subject = "CMS-PLUGIN-REPORT";
-            $message = '1C BITRIX';
-            try { $host = PaynetHandler::getSiteHost(); } catch (\Throwable $e) { $host = "localhost"; }
-            $from = "noreply@{$host}";
-
-            $headers = [
-                "From" => $from,
-                "Reply-To" => $from,
-                "Content-Type" => "text/html; charset=utf-8"
-            ];
-
-            $logsPath = $_SERVER['DOCUMENT_ROOT'] . BX_ROOT . '/modules/payneteasypayments.ecom/logs';
-            $logs = array_diff(scandir($logsPath), ['.','..']);
-            if (!empty($logs)) {
-                foreach ($logs as $log) {
-                    $message .= PHP_EOL . $log . PHP_EOL;
-                    // Logs contain customer data: it is removed before the text leaves the site
-                    $message .= $this->maskPersonalData((string)file_get_contents($logsPath . DIRECTORY_SEPARATOR . $log));
-                }
-            }
-
-            // lock many sends
-            file_put_contents($_SERVER['DOCUMENT_ROOT'] . BX_ROOT . '/tmp/paynet.lock', time());
-
-            // Send the email
-            if(mail($to, $subject, $message, $headers)) {
-                echo \CAdminMessage::ShowMessage([
-                    'MESSAGE' => 'Отправка логов',
-                    'TYPE' => 'OK',
-                    'DETAILS' => 'Данные успешно отправлены',
-                    'HTML' => true,
-                ]);
-            } else {
-                echo \CAdminMessage::ShowMessage([
-                    'MESSAGE' => 'Отправка логов',
-                    'TYPE' => 'ERROR',
-                    'DETAILS' => 'На сайте есть ограничения на использование PHP функции mail(), письмо не удается отправить',
-                    'HTML' => true,
-                ]);
-            }
-        }
     }
 
     /**

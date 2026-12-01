@@ -9,6 +9,11 @@ error_reporting(E_ALL);
 
 class PaynetHandler
 {
+    /**
+     * Final statuses of a payment attempt that is not paid
+     */
+    const FINAL_DECLINED = ['declined', 'filtered', 'error'];
+
     private static $logger;
 
     /**
@@ -35,6 +40,25 @@ class PaynetHandler
             throw new \Bitrix\Main\SystemException('PaynetEasy: set the site server URL in the Bitrix site settings');
         }
         return preg_replace('~^https?://~i', '', rtrim($host, '/'));
+    }
+
+    /**
+     * Scheme of the shop URLs. Behind a TLS proxy the web server itself gets
+     * plain http, so the proxy headers are checked too (they can only turn
+     * the scheme to https).
+     */
+    public static function getSiteScheme()
+    {
+        $https = strtolower((string)($_SERVER['HTTPS'] ?? ''));
+        if (($https !== '' && $https !== 'off')
+            || (string)($_SERVER['SERVER_PORT'] ?? '') === '443'
+            || strtolower(trim(explode(',', (string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? ''))[0])) === 'https'
+            || strtolower((string)($_SERVER['HTTP_X_FORWARDED_SSL'] ?? '')) === 'on'
+            || strtolower((string)($_SERVER['REQUEST_SCHEME'] ?? '')) === 'https') {
+            return 'https';
+        }
+
+        return 'http';
     }
 
 
@@ -145,7 +169,7 @@ class PaynetHandler
         $successUrl = $returnUrl;
         $failUrl = $returnUrl;
 
-        $protocol = (empty($_SERVER['HTTPS']) ? 'http' : 'https');
+        $protocol = self::getSiteScheme();
         $host = self::getSiteHost($order->getSiteId());
 
         $returnUrl = "{$protocol}://{$host}{$returnUrl}";
@@ -329,8 +353,9 @@ class PaynetHandler
             // A customer may start several payment attempts (a declined card, another tab):
             // check all of them, an approved attempt wins, then a processing one
             self::ensurePaymentsTable();
-            $sql = 'SELECT `paynet_order_id` FROM `payneteasy_payments` WHERE '.self::getAttemptsCondition($orderId, $paymentId, $legacyRows).' ORDER BY `id` DESC LIMIT 50';
-            $result = \Bitrix\Main\Application::getConnection()->query($sql);
+            $connection = \Bitrix\Main\Application::getConnection();
+            $sql = 'SELECT `id`, `paynet_order_id`, `final_status` FROM `payneteasy_payments` WHERE '.self::getAttemptsCondition($orderId, $paymentId, $legacyRows).' ORDER BY `id` DESC LIMIT 50';
+            $result = $connection->query($sql);
 
             $actionUrl = $params['PAYNET_LIVE_URL'];
             if ($sandbox)
@@ -341,6 +366,21 @@ class PaynetHandler
             $processing = null;
 
             while ($row = $result->fetch()) {
+                // An attempt the gateway has already declined does not change any more:
+                // its stored status is used, the gateway is not asked again
+                $finalStatus = trim((string)($row['final_status'] ?? ''));
+                if (in_array($finalStatus, self::FINAL_DECLINED, true)) {
+                    if ($latest === null) {
+                        $latest = [
+                            'type' => 'status-response',
+                            'status' => $finalStatus,
+                            'paynet-order-id' => (string)$row['paynet_order_id'],
+                            'merchant-order-id' => (string)$orderId,
+                        ];
+                    }
+                    continue;
+                }
+
                 $data = [
                     'login' => $params['PAYNET_LOGIN'],
                     'client_orderid' => (string)$orderId,
@@ -388,6 +428,17 @@ class PaynetHandler
                         'paynet_order_id' => $row['paynet_order_id'],
                     ]);
                     continue;
+                }
+
+                // Only a declined sale: a declined refund leaves the sale paid
+                if (in_array($attemptStatus, self::FINAL_DECLINED, true)
+                    && trim((string)($attempt['type'] ?? '')) === 'status-response'
+                    && in_array(strtolower(trim((string)($attempt['transaction-type'] ?? ''))), ['', 'sale'], true)
+                    && $merchantOrderId !== null) {
+                    $connection->query(
+                        'UPDATE `payneteasy_payments` SET `final_status`=\''.$connection->getSqlHelper()->forSql($attemptStatus)
+                        .'\' WHERE `id`='.(int)$row['id']
+                    );
                 }
 
                 if ($attemptStatus === 'approved' || $attemptStatus === 'refunded') {
@@ -666,6 +717,10 @@ class PaynetHandler
         if (!isset($columns['redirect_url'])) {
             $connection->query('ALTER TABLE `payneteasy_payments` ADD `redirect_url` varchar(1024) DEFAULT NULL');
         }
+        if (!isset($columns['final_status'])) {
+            // Declined attempts keep their status: the gateway is not asked about them again
+            $connection->query('ALTER TABLE `payneteasy_payments` ADD `final_status` varchar(16) DEFAULT NULL');
+        }
         if (!isset($columns['payment_id'])) {
             // The Bitrix payment of the attempt: an order may have several payments
             $connection->query('ALTER TABLE `payneteasy_payments` ADD `payment_id` int DEFAULT NULL');
@@ -797,10 +852,11 @@ class PaynetHandler
         self::ensurePaymentsTable();
 
         $row = \Bitrix\Main\Application::getConnection()->query(
-            'SELECT `paynet_order_id`, `redirect_url` FROM `payneteasy_payments` WHERE '.self::getAttemptsCondition($orderId, $paymentId, $legacyRows).' ORDER BY `id` DESC LIMIT 1'
+            'SELECT `paynet_order_id`, `redirect_url`, `final_status` FROM `payneteasy_payments` WHERE '.self::getAttemptsCondition($orderId, $paymentId, $legacyRows).' ORDER BY `id` DESC LIMIT 1'
         )->fetch();
 
-        if (empty($row['redirect_url']) || strpos($row['redirect_url'], 'https://') !== 0) {
+        if (empty($row['redirect_url']) || strpos($row['redirect_url'], 'https://') !== 0
+            || in_array(trim((string)($row['final_status'] ?? '')), self::FINAL_DECLINED, true)) {
             return null;
         }
 

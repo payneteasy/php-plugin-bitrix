@@ -244,12 +244,54 @@ class PaynetEasyLogger
      */
     public static function appendProtected(string $file, string $text): bool
     {
-        clearstatcache(true, $file);
-        if (!is_file($file) || filesize($file) === 0) {
-            $text = self::LOG_GUARD . $text;
+        // The size check and the write are done under one lock:
+        // a log cleared in between would otherwise lose its guard line
+        $handle = @fopen($file, 'c');
+        if ($handle === false) {
+            return false;
         }
 
-        return file_put_contents($file, $text, FILE_APPEND | LOCK_EX) !== false;
+        $written = false;
+        if (flock($handle, LOCK_EX)) {
+            $stat = fstat($handle);
+            if (!$stat || $stat['size'] === 0) {
+                $text = self::LOG_GUARD . $text;
+            }
+            fseek($handle, 0, SEEK_END);
+            $written = fwrite($handle, $text) === strlen($text);
+            fflush($handle);
+            flock($handle, LOCK_UN);
+        }
+        fclose($handle);
+
+        return $written;
+    }
+
+    /**
+     * Empties a log file, keeping its guard line. Uses the lock of appendProtected().
+     *
+     * @param string $file Path of the .php log file.
+     *
+     * @return bool
+     */
+    public static function clearProtected(string $file): bool
+    {
+        $handle = @fopen($file, 'c');
+        if ($handle === false) {
+            return false;
+        }
+
+        $cleared = false;
+        if (flock($handle, LOCK_EX)) {
+            $cleared = ftruncate($handle, 0)
+                && rewind($handle)
+                && fwrite($handle, self::LOG_GUARD) === strlen(self::LOG_GUARD);
+            fflush($handle);
+            flock($handle, LOCK_UN);
+        }
+        fclose($handle);
+
+        return $cleared;
     }
 
     /**

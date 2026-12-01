@@ -124,7 +124,8 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
             // The card form names the payment: an order may have several payments
             $formQuery = '?ORDER_ID='.(int)$orderId.'&PAYNET_PAYMENT='.(int)$payment->getId();
             $callbackUrl = '/bitrix/tools/sale_ps_result.php'.$formQuery;
-            $protocol = (empty($_SERVER['HTTPS']) ? 'http' : 'https');
+            // The card form is always sent over https, whatever the scheme of this request
+            $protocol = 'https';
             $host = \Paynet\Pay\PaynetHandler::getSiteHost();
             $redirectUrl = "{$protocol}://{$host}{$callbackUrl}";
             // With 3-D Secure the form goes to the module's own script in /bitrix/tools/
@@ -193,7 +194,7 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
             .'&PAYNET_RESULT=1';
         $failUrl = $successUrl;
 
-        $protocol = (empty($_SERVER['HTTPS']) ? 'http' : 'https');
+        $protocol = PaynetHandler::getSiteScheme();
         $host = \Paynet\Pay\PaynetHandler::getSiteHost();
         $successUrl = "{$protocol}://{$host}{$successUrl}";
         $failUrl = "{$protocol}://{$host}{$failUrl}";
@@ -623,7 +624,7 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
         if (isset($orderStatus['error-message'])) {
             $this->logger->error("Order {$orderId} take error code: {$orderStatus['error-code']}");
             $failUrl = '/bitrix/tools/sale_ps_fail.php?ORDER_ID='.$orderId;
-            $protocol = (empty($_SERVER['HTTPS']) ? 'http' : 'https');
+            $protocol = PaynetHandler::getSiteScheme();
             $host = \Paynet\Pay\PaynetHandler::getSiteHost();
             $failUrl = "{$protocol}://{$host}{$failUrl}";
             LocalRedirect($failUrl, true);

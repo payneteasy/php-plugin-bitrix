@@ -406,8 +406,8 @@ class paynetDebug {
         $logs = array_filter(array_diff(scandir($logsPath), ['.','..']), function ($name) { return substr($name, -8) === '.log.php'; });
         if (!empty($logs)) {
             foreach ($logs as $log) {
-                // An empty file gets the guard line again with the next record
-                file_put_contents($logsPath . DIRECTORY_SEPARATOR . $log, '');
+                // The guard line stays: the cleared log still cannot be read from the web
+                PaynetEasyLogger::clearProtected($logsPath . DIRECTORY_SEPARATOR . $log);
             }
         }
     }

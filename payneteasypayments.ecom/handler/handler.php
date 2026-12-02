@@ -128,8 +128,9 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
             $protocol = 'https';
             $host = \Paynet\Pay\PaynetHandler::getSiteHost();
             $redirectUrl = "{$protocol}://{$host}{$callbackUrl}";
-            // With 3-D Secure the form goes to the module's own script in /bitrix/tools/
-            if ($this->params['PAYNET_THREE_D_SECURE'] == 'Y' && PaynetHandler::ensureThreeDSecureScript()) {
+            // The form goes to the module's own script in /bitrix/tools/: it takes the
+            // card out of the request that the Bitrix payment handler writes to its log
+            if (PaynetHandler::ensureCardScript()) {
                 $redirectUrl = '/bitrix/tools/payneteasy_3ds.php'.$formQuery;
                 $redirectUrl = "{$protocol}://{$host}{$redirectUrl}";
             }
@@ -222,7 +223,7 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
 
             if ($isDirect) {
                 $PaynetHandler = new PaynetHandler();
-                $hasCard = isset($_POST['expire_year']) && isset($_POST['expire_month']) && isset($_POST['credit_card_number']) && isset($_POST['card_printed_name']) && isset($_POST['cvv2']);
+                $hasCard = count(PaynetHandler::getSubmittedCard()) === count(PaynetHandler::CARD_FIELDS);
                 // Only the customer of the order may start a payment with a card
                 if ($hasCard && !PaynetHandler::isOrderOwnerRequest($order)) {
                     $this->logger->error("Order {$shopOrderId}: card payment request not from the order customer, ignored");

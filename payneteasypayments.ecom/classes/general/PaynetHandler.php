@@ -142,11 +142,13 @@ class PaynetHandler
 
         global $USER;
 
-        $payneteasy_card_number       = $_POST['credit_card_number']??'';
-        $payneteasy_card_expiry_month = $_POST['expire_month']??'';
-        $payneteasy_card_expiry_year  = $_POST['expire_year']??'';
-        $payneteasy_card_name         = $_POST['card_printed_name']??'';
-        $payneteasy_card_cvv          = $_POST['cvv2']??'';
+        $submittedCard                = self::getSubmittedCard();
+        $payneteasy_card_number       = $submittedCard['credit_card_number']??'';
+        $payneteasy_card_expiry_month = $submittedCard['expire_month']??'';
+        $payneteasy_card_expiry_year  = $submittedCard['expire_year']??'';
+        $payneteasy_card_name         = $submittedCard['card_printed_name']??'';
+        $payneteasy_card_cvv          = $submittedCard['cvv2']??'';
+        unset($submittedCard);
 
         $card_data = [
             'credit_card_number' => $payneteasy_card_number??'',
@@ -818,6 +820,41 @@ class PaynetHandler
      *
      * @return bool TRUE if the script is in place.
      */
+    /**
+     * Fields of the card form
+     */
+    const CARD_FIELDS = ['credit_card_number', 'card_printed_name', 'expire_month', 'expire_year', 'cvv2'];
+
+    /**
+     * The card sent by the customer. The module's card script (payneteasy_3ds.php)
+     * takes the card out of the request before the Bitrix payment handler logs it
+     * and keeps it here; a form sent to the result handler directly is read from POST.
+     *
+     * @return array Only the card fields that were sent
+     */
+    public static function getSubmittedCard()
+    {
+        $source = (isset($GLOBALS['PAYNETEASY_CARD']) && is_array($GLOBALS['PAYNETEASY_CARD'])) ? $GLOBALS['PAYNETEASY_CARD'] : $_POST;
+
+        $card = [];
+        foreach (self::CARD_FIELDS as $field) {
+            if (isset($source[$field]) && is_scalar($source[$field])) {
+                $card[$field] = (string)$source[$field];
+            }
+        }
+
+        return $card;
+    }
+
+    /**
+     * The module's script that takes the card form: the card does not reach
+     * the request log of the Bitrix payment handler.
+     */
+    public static function ensureCardScript()
+    {
+        return self::ensureThreeDSecureScript();
+    }
+
     public static function ensureThreeDSecureScript()
     {
         return self::ensureToolsScript('payneteasy_3ds.php');

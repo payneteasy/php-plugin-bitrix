@@ -112,6 +112,23 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
             // do not start another sale for the same order
             $redirectUrl = PaynetHandler::getOpenPaymentForm($this->params, $orderId, $payment->getId(), $this->useLegacyAttempts($payment));
             if ($redirectUrl === null && isset($orderId)) {
+                // An earlier form may be paid already, with the result not recorded
+                // yet, or its status may not be known now: then no new form is made
+                try {
+                    $prior = trim((string)($this->getOrderStatus($payment, $orderId)['status'] ?? ''));
+                } catch (\Exception $e) {
+                    $prior = PaynetHandler::STATUS_UNKNOWN;
+                }
+                if (in_array($prior, ['approved', 'processing', PaynetHandler::STATUS_UNKNOWN], true)) {
+                    $this->logger->error("Order {$orderId}: an earlier payment attempt is {$prior}, no new payment form");
+                    $this->setExtraParams([
+                        'ERROR' => 'PROCESSING',
+                        'NOTICE' => 'PROCESSING',
+                        'ORDER_ID' => $orderId,
+                        'WINDOW' => true,
+                    ]);
+                    return $this->showTemplate($payment, "template");
+                }
                 $paynetPaymentResponse = $PaynetHandler->getPaynetPaymentResponse(
                     $this->order,
                     $this->params,

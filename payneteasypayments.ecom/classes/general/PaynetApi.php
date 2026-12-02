@@ -2,8 +2,6 @@
 
 namespace Paynet\Pay;
 
-error_reporting(E_ALL);
-
 class PaynetApi
 {
     protected $url = 'paynet/api/v2/';

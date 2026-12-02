@@ -22,7 +22,7 @@ class payneteasypayments_ecom extends CModule
         // If BX_ROOT is not defined
         if (!defined('BX_ROOT')) {
             if (file_exists($_SERVER['DOCUMENT_ROOT'] . '/bitrix/modules/main/bx_root.php')) {
-                require '/bitrix/modules/main/bx_root.php';
+                require $_SERVER['DOCUMENT_ROOT'] . '/bitrix/modules/main/bx_root.php';
             } else {
                 define('BX_ROOT', '/bitrix');
             }
@@ -116,10 +116,8 @@ class payneteasypayments_ecom extends CModule
             echo \CAdminMessage::ShowMessage(Loc::getMessage('PAYNET_MODULE_INSTALL_HANDLER_ERROR'));
         }
 
-        CopyDirFiles($_SERVER["DOCUMENT_ROOT"]."/bitrix/modules/payneteasypayments.ecom/install/images", $_SERVER["DOCUMENT_ROOT"]."/bitrix/images/sale/sale_payments");
-
-        // MEDIA MOVED
-        $psLinkMediaComplete = CopyDirFiles(__DIR__ . "/install/images", $this->MODULE_MEDIA_PATH, true, true);
+        // Logotype of the payment system
+        $psLinkMediaComplete = CopyDirFiles(__DIR__ . '/images', Application::getDocumentRoot() . BX_ROOT . '/images/sale/sale_payments', true, true);
         $this->paynetLoggerInstall('Media copying: ' . $psLinkMediaComplete, 'InstallFiles()');
         if (!$psLinkMediaComplete) {
             echo \CAdminMessage::ShowMessage(Loc::getMessage('PAYNET_MODULE_INSTALL_MEDIA_ERROR'));
@@ -151,9 +149,8 @@ class payneteasypayments_ecom extends CModule
 
         $this->UnInstallBussVal();
 
-        $connection = \Bitrix\Main\Application::getConnection();
-        $sql = "DROP TABLE `payneteasy_payments`;";
-        $connection->query($sql);
+        // The payment attempts table is kept: it is the history of the payments, and a
+        // module installed again uses it for the refunds and statuses of earlier orders
 
         $this->paynetLoggerInstall('Module unregister', 'DoUninstall');
 
@@ -162,10 +159,11 @@ class payneteasypayments_ecom extends CModule
 
     function UnInstallFiles()
     {
-        // Handlers
-        DeleteDirFilesEx($_SERVER['DOCUMENT_ROOT'] . BX_ROOT . '/' . $this->MODULE_SALE . '/');
+        // DeleteDirFilesEx() takes paths from the site root
+        // Handler of the payment system
+        DeleteDirFilesEx(BX_ROOT . '/modules/sale/handlers/paysystem/' . $this->MODULE_SALE . '/');
         // Logotype
-        DeleteDirFilesEx($_SERVER['DOCUMENT_ROOT'] . BX_ROOT . '/' . $this->MODULE_SALE . '.png');
+        DeleteDirFilesEx(BX_ROOT . '/images/sale/sale_payments/' . $this->MODULE_SALE . '.png');
         // Customer return script
         DeleteDirFilesEx(BX_ROOT . '/tools/payneteasy_return.php');
         // Card form target for 3-D Secure

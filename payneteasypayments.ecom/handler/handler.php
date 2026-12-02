@@ -16,8 +16,6 @@ use Bitrix\Sale\PaySystem;
 use Paynet\Pay\PaynetHandler;
 use Paynet\Pay\PaynetEasyLogger;
 
-error_reporting(E_ERROR | E_WARNING | E_PARSE);
-
 if (!Loader::includeModule('payneteasypayments.ecom')) {
     throw new SystemException('payneteasypayments.ecom module not found');
 }
@@ -368,7 +366,7 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
             // A declined attempt (VC) does not block a later approved payment;
             // a paid payment and the order status set since then are left as they are
             if (!$payment->isPaid() && $order->getField('STATUS_ID') !== 'VR') {
-                $this->setTransaction($payment, 'Y', 'P');
+                $this->setTransaction($payment, 'Y', $this->getPaidStatus());
             }
             return 'approved';
         }
@@ -641,6 +639,17 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
         return $paid;
     }
 
+
+    /**
+     * Order status for a paid order: the "Order status" setting of the payment system,
+     * or P when it is not set or names the new order status or a status of the module.
+     */
+    private function getPaidStatus(): string
+    {
+        $status = trim((string)($this->params['PAYNET_ORDER_STATUS'] ?? ''));
+
+        return $status === '' || in_array($status, ['N', 'VP', 'VC', 'VR'], true) ? 'P' : $status;
+    }
 
     private function setTransaction($payment, $isPaid, $statusId, $isCanceled = null)
     {

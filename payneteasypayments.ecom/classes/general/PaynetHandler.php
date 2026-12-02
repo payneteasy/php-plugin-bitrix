@@ -5,8 +5,6 @@ namespace Paynet\Pay;
 use Bitrix\Main\ArgumentNullException;
 use Exception;
 
-error_reporting(E_ALL);
-
 class PaynetHandler
 {
     /**

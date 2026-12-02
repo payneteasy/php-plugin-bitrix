@@ -200,6 +200,14 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
         $successUrl = "{$protocol}://{$host}{$successUrl}";
         $failUrl = "{$protocol}://{$host}{$failUrl}";
 
+        // Anyone can open this address: a request that is not a signed gateway
+        // notification asks the gateway only within a limit per client address
+        if (!PaynetHandler::isSignedCallback($this->params, $shopOrderId, $request) && !PaynetHandler::mayAskGateway()) {
+            $this->logger->error("Order {$shopOrderId}: too many requests from the client address, the gateway is not asked");
+            LocalRedirect($failUrl, true);
+            return false;
+        }
+
         // The customer return and the gateway callback come at the same time:
         // one request at a time checks and changes an order.
         if (!PaynetHandler::lockOrder($shopOrderId)) {
@@ -348,9 +356,14 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
             return 'approved';
         }
 
+        // Statuses the module may replace: the new order status and its own ones.
+        // A status set by the shop is kept, and a paid payment of the order is not
+        // made unpaid by the result of another transaction (e.g. a declined refund).
+        $mayChange = !$payment->isPaid() && in_array($order->getField('STATUS_ID'), ['N', 'VP', 'VC'], true);
+
         if ($status === 'processing') {
             // processing is not a final status: keep the payment unpaid, mark as pending
-            if (!$order->isPaid() && $order->getField('STATUS_ID') !== 'VP') {
+            if ($mayChange && $order->getField('STATUS_ID') !== 'VP') {
                 $this->setTransaction($payment, 'N', 'VP');
             }
             return 'processing';
@@ -364,7 +377,7 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
         }
 
         if (in_array($status, ['declined', 'error', 'filtered'], true)) {
-            if (!$order->isPaid() && $order->getField('STATUS_ID') !== 'VC') {
+            if ($mayChange && $order->getField('STATUS_ID') !== 'VC') {
                 // Declined attempt: the order stays open for another payment
                 $this->setTransaction($payment, 'N', 'VC');
             }

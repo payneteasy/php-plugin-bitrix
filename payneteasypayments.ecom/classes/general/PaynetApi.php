@@ -49,6 +49,12 @@ class PaynetApi
 
     protected function curlRequestHandler($action, $data, $method, $integration_method, $type, $action_url)
     {
+        // Card data and signatures go only to an https gateway address
+        if (strtolower((string)parse_url((string)$action_url, PHP_URL_SCHEME)) !== 'https') {
+            throw new \Exception('The gateway URL must be an https address');
+        }
+        $action_url = rtrim((string)$action_url, '/').'/';
+
         $curl = curl_init($action_url.$this->url.$action);
 
         curl_setopt_array($curl, array
@@ -61,6 +67,15 @@ class PaynetApi
             CURLOPT_CONNECTTIMEOUT => 10,
             CURLOPT_TIMEOUT        => 60,
         ));
+
+        // Only https, also after a redirect
+        if (defined('CURLOPT_PROTOCOLS_STR')) {
+            curl_setopt($curl, CURLOPT_PROTOCOLS_STR, 'https');
+            curl_setopt($curl, CURLOPT_REDIR_PROTOCOLS_STR, 'https');
+        } else {
+            curl_setopt($curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+            curl_setopt($curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
+        }
 
         curl_setopt($curl, CURLOPT_POSTFIELDS, http_build_query($data));
 

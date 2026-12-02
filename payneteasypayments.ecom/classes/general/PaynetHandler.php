@@ -20,6 +20,10 @@ class PaynetHandler
      */
     const STATUS_UNKNOWN = 'unknown';
 
+    // Requests that may ask the gateway, per client address and window (seconds)
+    const REQUEST_LIMIT = 60;
+    const REQUEST_WINDOW = 600;
+
     private static $logger;
 
     /**
@@ -375,7 +379,7 @@ class PaynetHandler
             // check all of them, an approved attempt wins, then a processing one
             self::ensurePaymentsTable();
             $connection = \Bitrix\Main\Application::getConnection();
-            $sql = 'SELECT `id`, `paynet_order_id`, `final_status` FROM `payneteasy_payments` WHERE '.self::getAttemptsCondition($orderId, $paymentId, $legacyRows).' ORDER BY `id` DESC LIMIT 50';
+            $sql = 'SELECT `id`, `paynet_order_id`, `final_status` FROM `payneteasy_payments` WHERE '.self::getAttemptsCondition($orderId, $paymentId, $legacyRows).' ORDER BY `id` DESC LIMIT 20';
             $result = $connection->query($sql);
 
             $actionUrl = $params['PAYNET_LIVE_URL'];
@@ -807,9 +811,7 @@ class PaynetHandler
         };
         $paynetOrderId = $field('orderid');
         $key = (string)($params['PAYNET_CONTROL_KEY'] ?? '');
-        if (!preg_match('/^[1-9][0-9]{0,18}$/', $paynetOrderId) || $field('client_orderid') !== (string)(int)$orderId
-            || $key === '' || $field('status') === ''
-            || !hash_equals(sha1($field('status').$paynetOrderId.$field('client_orderid').$key), strtolower($field('control')))) {
+        if (!preg_match('/^[1-9][0-9]{0,18}$/', $paynetOrderId) || !self::isSignedCallback($params, $orderId, $request)) {
             return;
         }
 
@@ -840,6 +842,49 @@ class PaynetHandler
             && trim((string)($status['paynet-order-id'] ?? '')) === $paynetOrderId) {
             $connection->query('UPDATE `payneteasy_payments` SET `paynet_order_id`='.$paynetOrderId.' WHERE `id`='.(int)$marker['id']);
         }
+    }
+
+    /**
+     * TRUE for a gateway notification of the order signed with the merchant key:
+     * sha1(status + orderid + client_orderid + key).
+     */
+    public static function isSignedCallback($params, $orderId, $request)
+    {
+        $field = function ($name) use ($request) {
+            $value = $request->get($name);
+            return is_scalar($value) ? trim((string)$value) : '';
+        };
+        $key = (string)($params['PAYNET_CONTROL_KEY'] ?? '');
+
+        return $key !== '' && $field('status') !== '' && $field('orderid') !== ''
+            && $field('client_orderid') === (string)(int)$orderId
+            && hash_equals(sha1($field('status').$field('orderid').$field('client_orderid').$key), strtolower($field('control')));
+    }
+
+    /**
+     * Counts a request that may ask the gateway, per client address: FALSE when
+     * the address has made REQUEST_LIMIT such requests in REQUEST_WINDOW seconds.
+     * There is no limit per order: an outsider must not block the order's customer.
+     */
+    public static function mayAskGateway()
+    {
+        $connection = \Bitrix\Main\Application::getConnection();
+        $connection->query('CREATE TABLE IF NOT EXISTS `payneteasy_request_limit` ('
+            .'`address` char(64) NOT NULL PRIMARY KEY, `window_start` int unsigned NOT NULL, `hits` int unsigned NOT NULL)');
+
+        $address = hash('sha256', (string)($_SERVER['REMOTE_ADDR'] ?? ''));
+        $now = time();
+        // A new window starts when the previous one is over; otherwise the request is counted
+        $connection->query('INSERT INTO `payneteasy_request_limit` (`address`, `window_start`, `hits`) VALUES (\''.$address.'\', '.$now.', 1)'
+            .' ON DUPLICATE KEY UPDATE `hits` = IF(`window_start` < '.($now - self::REQUEST_WINDOW).', 1, `hits` + 1),'
+            .' `window_start` = IF(`window_start` < '.($now - self::REQUEST_WINDOW).', '.$now.', `window_start`)');
+        // Old windows of other addresses are removed now and then
+        if (mt_rand(1, 100) === 1) {
+            $connection->query('DELETE FROM `payneteasy_request_limit` WHERE `window_start` < '.($now - self::REQUEST_WINDOW));
+        }
+        $row = $connection->query('SELECT `hits` FROM `payneteasy_request_limit` WHERE `address`=\''.$address.'\'')->fetch();
+
+        return $row && (int)$row['hits'] <= self::REQUEST_LIMIT;
     }
 
     /**

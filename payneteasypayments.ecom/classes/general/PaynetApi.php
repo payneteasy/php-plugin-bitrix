@@ -56,7 +56,10 @@ class PaynetApi
             CURLOPT_HEADER         => 0,
             CURLOPT_USERAGENT      => 'Payneteasy-Client/1.0',
             CURLOPT_POST           => 1,
-            CURLOPT_RETURNTRANSFER => 1
+            CURLOPT_RETURNTRANSFER => 1,
+            // A request without an answer must not hang until the PHP time limit
+            CURLOPT_CONNECTTIMEOUT => 10,
+            CURLOPT_TIMEOUT        => 60,
         ));
 
         curl_setopt($curl, CURLOPT_POSTFIELDS, http_build_query($data));

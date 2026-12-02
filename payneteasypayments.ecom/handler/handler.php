@@ -221,6 +221,12 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
 
             $isDirect = $this->params['PAYNET_PAYMENT_METHOD'] == 'direct';
 
+            // A signed gateway notification may bring the gateway id of a direct sale
+            // whose answer was lost; it is taken only after the gateway confirms it
+            if ($isDirect) {
+                PaynetHandler::adoptCallbackAttempt($this->params, $shopOrderId, $paymentId, $request);
+            }
+
             if ($isDirect) {
                 $PaynetHandler = new PaynetHandler();
                 $hasCard = count(PaynetHandler::getSubmittedCard()) === count(PaynetHandler::CARD_FIELDS);
@@ -232,7 +238,7 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
                 // A repeated submit of the card form must not send another sale
                 if ($hasCard) {
                     $priorStatus = $payment->isPaid() ? 'approved' : trim((string)($this->getOrderStatus($payment, $shopOrderId)['status'] ?? ''));
-                    if ($priorStatus === 'approved' || $priorStatus === 'processing') {
+                    if (in_array($priorStatus, ['approved', 'processing', PaynetHandler::STATUS_UNKNOWN], true)) {
                         $this->logger->error("Order {$shopOrderId}: a payment attempt is already {$priorStatus}, the card form is not sent again");
                         $hasCard = false;
                     }

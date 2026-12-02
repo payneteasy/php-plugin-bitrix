@@ -14,6 +14,12 @@ class PaynetHandler
      */
     const FINAL_DECLINED = ['declined', 'filtered', 'error'];
 
+    /**
+     * Status of a direct sale without an answer from the gateway: it may have been
+     * made. Its attempt is kept with the gateway id 0, and no new sale is sent.
+     */
+    const STATUS_UNKNOWN = 'unknown';
+
     private static $logger;
 
     /**
@@ -240,6 +246,7 @@ class PaynetHandler
                     $params['PAYNET_ENDPOINT_ID']
                 );
             } elseif ($params['PAYNET_PAYMENT_METHOD'] == 'direct') {
+                $directSaleSent = true;
                 self::$logger->debug(
                     __FUNCTION__ . ' > direct ', [
                     'arguments' => [
@@ -278,6 +285,18 @@ class PaynetHandler
                 $e->getMessage(),
                 $orderId ?: ''
             ), $context);
+
+            // No answer to a direct sale: the card may have been charged. The attempt
+            // is kept without a gateway id, so no new sale is sent for this payment;
+            // a signed gateway notification can still bring the id.
+            if (!empty($directSaleSent) && ctype_digit((string)$orderId)) {
+                self::ensurePaymentsTable();
+                $attemptPaymentId = $payment && (int)$payment->getId() > 0 ? (int)$payment->getId() : 'NULL';
+                \Bitrix\Main\Application::getConnection()->query(
+                    'INSERT INTO `payneteasy_payments` (`paynet_order_id`, `merchant_order_id`, `payment_id`) VALUES (0, '.(int)$orderId.', '.$attemptPaymentId.')'
+                );
+                throw new Exception("Результат оплаты пока неизвестен. Не оплачивайте заказ повторно: обратитесь в магазин, он проверит платёж.");
+            }
 
             throw new Exception("Запрос не достиг адресата. Повторите попытку позднее.");
         }
@@ -366,8 +385,15 @@ class PaynetHandler
             $PaynetHandler = new PaynetHandler;
             $latest = null;
             $processing = null;
+            $unknown = false;
 
             while ($row = $result->fetch()) {
+                // A direct sale without an answer: there is no gateway id to ask about
+                if ((string)$row['paynet_order_id'] === '0') {
+                    $unknown = true;
+                    continue;
+                }
+
                 // An attempt the gateway has already declined does not change any more:
                 // its stored status is used, the gateway is not asked again
                 $finalStatus = trim((string)($row['final_status'] ?? ''));
@@ -459,6 +485,8 @@ class PaynetHandler
 
             if ($processing !== null) {
                 $response = $processing;
+            } elseif ($unknown && empty($response)) {
+                $response = ['status' => self::STATUS_UNKNOWN];
             } elseif ($latest !== null) {
                 $response = $latest;
             }
@@ -764,6 +792,54 @@ class PaynetHandler
         }
 
         return $condition.' AND payment_id IS NULL';
+    }
+
+    /**
+     * Takes the gateway id from a signed gateway notification for a direct sale of
+     * the payment whose answer was lost (attempt with the gateway id 0), after a
+     * status request confirms that the id belongs to this order.
+     */
+    public static function adoptCallbackAttempt($params, $orderId, $paymentId, $request)
+    {
+        $field = function ($name) use ($request) {
+            $value = $request->get($name);
+            return is_scalar($value) ? trim((string)$value) : '';
+        };
+        $paynetOrderId = $field('orderid');
+        $key = (string)($params['PAYNET_CONTROL_KEY'] ?? '');
+        if (!preg_match('/^[1-9][0-9]{0,18}$/', $paynetOrderId) || $field('client_orderid') !== (string)(int)$orderId
+            || $key === '' || $field('status') === ''
+            || !hash_equals(sha1($field('status').$paynetOrderId.$field('client_orderid').$key), strtolower($field('control')))) {
+            return;
+        }
+
+        self::ensurePaymentsTable();
+        $connection = \Bitrix\Main\Application::getConnection();
+        $condition = self::getAttemptsCondition((int)$orderId, $paymentId);
+        $marker = $connection->query('SELECT `id` FROM `payneteasy_payments` WHERE '.$condition.' AND `paynet_order_id`=0 ORDER BY `id` DESC LIMIT 1')->fetch();
+        $known = $connection->query('SELECT `id` FROM `payneteasy_payments` WHERE merchant_order_id='.(int)$orderId.' AND `paynet_order_id`='.$paynetOrderId.' LIMIT 1')->fetch();
+        if (!$marker || $known) {
+            return;
+        }
+
+        $sandbox = ($params['PAYNET_SANDBOX'] ?? '') === 'Y';
+        $data = [
+            'login' => $params['PAYNET_LOGIN'],
+            'client_orderid' => (string)(int)$orderId,
+            'orderid' => $paynetOrderId,
+        ];
+        $data['control'] = (new self)->signStatusRequest($data, $params['PAYNET_LOGIN'], $key);
+        $status = (new PaynetApi($params['PAYNET_LOGIN'], $key, $params['PAYNET_ENDPOINT_ID'], $params['PAYNET_PAYMENT_METHOD'], $sandbox))->status(
+            $data,
+            $params['PAYNET_PAYMENT_METHOD'],
+            $sandbox,
+            $sandbox ? $params['PAYNET_SANDBOX_URL'] : $params['PAYNET_LIVE_URL'],
+            $params['PAYNET_ENDPOINT_ID']
+        );
+        if (trim((string)($status['merchant-order-id'] ?? '')) === (string)(int)$orderId
+            && trim((string)($status['paynet-order-id'] ?? '')) === $paynetOrderId) {
+            $connection->query('UPDATE `payneteasy_payments` SET `paynet_order_id`='.$paynetOrderId.' WHERE `id`='.(int)$marker['id']);
+        }
     }
 
     /**

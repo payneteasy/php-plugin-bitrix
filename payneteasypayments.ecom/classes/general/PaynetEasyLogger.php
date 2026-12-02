@@ -16,6 +16,15 @@ class PaynetEasyLogger
      */
     const LOG_GUARD = "<?php die(); ?>\n";
 
+    // Days a log file is kept
+    const LOG_DAYS = 30;
+
+    // Context keys of customer and card data: their values are masked in the log
+    const PERSONAL_KEYS = 'first[-_ ]?name|last[-_ ]?name|middle[-_ ]?name|name|surname|card[-_ ]?printed[-_ ]?name|holder|card[-_ ]?holder[-_ ]?name|cardholder|'
+        . 'e-?mail|phone|mobile|tel|address1?|street|city|region|state|zip[-_ ]?code|zip|postcode|postal[-_ ]?code|country|'
+        . 'ip[-_ ]?address|ip|login|bin|last[-_ ]?four[-_ ]?digits|'
+        . 'credit[-_ ]?card[-_ ]?number|card[-_ ]?(?:no|num|number|pan)|pan|cvv2?|cvc2?|expire[-_ ]?(?:month|year)|card[-_ ]?exp[-_ ]?(?:month|year)';
+
     /**
      * @var string The path to the log file.
      */
@@ -29,7 +38,9 @@ class PaynetEasyLogger
         'showCurrentDate' => true,
         'showLogLevel' => true,
         'showBacktrace' => false,
-        'maskSensitiveData' => false,
+        // Customer data and gateway answers are always masked, also for loggers
+        // set up without this option
+        'maskSensitiveData' => true,
         'additionalCommonText' => ''
     ];
     
@@ -151,7 +162,16 @@ class PaynetEasyLogger
      */
     public function writeToFile(string $message)
     {
-        $this->logFilePath = dirname(__DIR__, 2) . '/logs/payneteasy.log.php';
+        // One file per day; files older than LOG_DAYS days are removed
+        $directory = dirname(__DIR__, 2) . '/logs';
+        $this->logFilePath = $directory . '/payneteasy-' . date('Y-m-d') . '.log.php';
+        if (mt_rand(1, 50) === 1) {
+            foreach ((array)glob($directory . '/payneteasy*.log.php') as $old) {
+                if (is_file($old) && filemtime($old) < time() - self::LOG_DAYS * 86400) {
+                    @unlink($old);
+                }
+            }
+        }
 
         if (!self::appendProtected($this->logFilePath, $message . PHP_EOL)) {
             throw new PaynetEasyException('Не удалось выполнить запись в файл логирования.');
@@ -383,6 +403,9 @@ class PaynetEasyLogger
      */
     private function maskSensitiveData(array $context): array
     {
+        // Customer data, card data and the bank page, in any part of the context
+        $context = self::maskPersonalFields($context);
+
         // Mask the values in data
         $dataKeys = ['client_id', 'client_secret', 'login', 'pass'];
         foreach ($dataKeys as $key) {
@@ -415,6 +438,29 @@ class PaynetEasyLogger
         }
 
         return $context;
+    }
+
+    /**
+     * Masks the customer and card fields of a context array at any depth; the bank
+     * page (html) is replaced with its length.
+     *
+     * @param array $data
+     *
+     * @return array
+     */
+    private static function maskPersonalFields(array $data): array
+    {
+        foreach ($data as $key => $value) {
+            if (is_array($value)) {
+                $data[$key] = self::maskPersonalFields($value);
+            } elseif (is_string($key) && strtolower($key) === 'html') {
+                $data[$key] = 'cnt-' . (string) strlen((string) $value);
+            } elseif (is_string($key) && preg_match('/^(?:' . self::PERSONAL_KEYS . ')$/i', $key)) {
+                $data[$key] = self::maskValue($value);
+            }
+        }
+
+        return $data;
     }
 
     /**

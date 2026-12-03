@@ -365,8 +365,10 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
         if ($status === 'approved' && $this->isPaidInFull($payment, $paynetStatusOrder)) {
             // A declined attempt (VC) does not block a later approved payment;
             // a paid payment and the order status set since then are left as they are
-            if (!$payment->isPaid() && $order->getField('STATUS_ID') !== 'VR') {
-                $this->setTransaction($payment, 'Y', $this->getPaidStatus());
+            if (!$payment->isPaid() && $order->getField('STATUS_ID') !== 'VR'
+                && !$this->setTransaction($payment, 'Y', $this->getPaidStatus())) {
+                // Bitrix did not save the payment: the customer is not told it is paid
+                return '';
             }
             return 'approved';
         }
@@ -651,17 +653,33 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
         return $status === '' || in_array($status, ['N', 'VP', 'VC', 'VR'], true) ? 'P' : $status;
     }
 
-    private function setTransaction($payment, $isPaid, $statusId, $isCanceled = null)
+    /**
+     * Changes the payment and the order status and saves the order.
+     *
+     * @return bool FALSE if Bitrix did not accept or save the change (it is logged)
+     */
+    private function setTransaction($payment, $isPaid, $statusId, $isCanceled = null): bool
     {
         $this->logger->debug(
             __FUNCTION__ . " Status for order {$payment->getOrderId()} change to {$statusId}", );
 
         // Complete transaction, change payment status and mark order to paid
-        $payment->setPaid($isPaid);
+        $results = [$payment->setPaid($isPaid)];
         $payment->setField('PAID', $isPaid);
         if ($isCanceled == 'Y') $payment->getOrder()->setField('CANCELED', $isCanceled);
         $payment->getOrder()->setField('STATUS_ID', $statusId);
-        $payment->getOrder()->save();
+        $results[] = $payment->getOrder()->save();
+
+        foreach ($results as $result) {
+            if (is_object($result) && method_exists($result, 'isSuccess') && !$result->isSuccess()) {
+                $this->logger->error(
+                    "Order {$payment->getOrderId()}: the change to {$statusId} was not saved: " . implode('; ', $result->getErrorMessages())
+                );
+                return false;
+            }
+        }
+
+        return true;
     }
 
 

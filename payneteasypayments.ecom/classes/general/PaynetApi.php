@@ -49,7 +49,7 @@ class PaynetApi
     {
         // Card data and signatures go only to an https gateway address
         if (strtolower((string)parse_url((string)$action_url, PHP_URL_SCHEME)) !== 'https') {
-            throw new \Exception('The gateway URL must be an https address');
+            throw new PaynetEasyException('The gateway URL must be an https address', ['request_sent' => false]);
         }
         $action_url = rtrim((string)$action_url, '/').'/';
 
@@ -79,6 +79,10 @@ class PaynetApi
 
         $response = curl_exec($curl);
 
+        // Did the request leave? Then the gateway may have processed it even without an answer:
+        // the connection was set up, or request bytes were sent.
+        $sent = curl_getinfo($curl, CURLINFO_APPCONNECT_TIME) > 0 || curl_getinfo($curl, CURLINFO_REQUEST_SIZE) > 0;
+
         if(curl_errno($curl))
         {
             $error_message  = 'Error occurred: ' . curl_error($curl);
@@ -88,18 +92,20 @@ class PaynetApi
         {
             $error_code     = curl_getinfo($curl, CURLINFO_HTTP_CODE);
             $error_message  = "Error occurred. HTTP code: '{$error_code}'";
+            // A 4xx answer is a refusal of the gateway; other codes leave the result open
+            $sent = !($error_code >= 400 && $error_code < 500);
         }
 
         curl_close($curl);
 
         if (!empty($error_message))
         {
-            throw new \Exception($error_message, $error_code);
+            throw new PaynetEasyException($error_message, ['request_sent' => $sent], (int)$error_code);
         }
 
         if(empty($response))
         {
-            throw new \Exception('Host response is empty');
+            throw new PaynetEasyException('Host response is empty', ['request_sent' => true]);
         }
 
         $responseFields = array();

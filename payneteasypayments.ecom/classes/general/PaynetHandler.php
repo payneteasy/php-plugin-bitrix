@@ -22,6 +22,13 @@ class PaynetHandler
     const REQUEST_LIMIT = 60;
     const REQUEST_WINDOW = 600;
 
+    /**
+     * How long a "result unknown" marker blocks a new payment (minutes)
+     */
+    const UNKNOWN_MINUTES = 30;
+
+    const UNKNOWN_RESULT_TEXT = 'Результат оплаты пока неизвестен. Не оплачивайте заказ повторно: обратитесь в магазин, он проверит платёж.';
+
     private static $logger;
 
     /**
@@ -216,6 +223,9 @@ class PaynetHandler
         if ($params['PAYNET_SANDBOX'] === 'Y')
             $sandbox = true;
 
+        $markerId = 0;
+        $saleCalled = false;
+
         try {
             $paynetRequest = new PaynetApi(
                 $params['PAYNET_LOGIN'],
@@ -248,7 +258,6 @@ class PaynetHandler
                     $params['PAYNET_ENDPOINT_ID']
                 );
             } elseif ($params['PAYNET_PAYMENT_METHOD'] == 'direct') {
-                $directSaleSent = true;
                 self::$logger->debug(
                     __FUNCTION__ . ' > direct ', [
                     'arguments' => [
@@ -258,6 +267,10 @@ class PaynetHandler
                         'actionUrl' => $actionUrl,
                     ]
                 ]);
+                // The attempt is recorded right before the request leaves: a process that dies
+                // while waiting for the answer still leaves the "result unknown" marker
+                $markerId = self::insertSaleMarker($orderId, $payment);
+                $saleCalled = true;
                 $response = $paynetRequest->saleDirect(
                     $data,
                     $params['PAYNET_PAYMENT_METHOD'],
@@ -274,7 +287,7 @@ class PaynetHandler
             }
 
 
-        } catch (\Exception | PaynetEasyException $e) {
+        } catch (\Throwable $e) {
             // Handle exception and log error
             $context = [
                 'file_exception' => $e->getFile(),
@@ -288,16 +301,21 @@ class PaynetHandler
                 $orderId ?: ''
             ), $context);
 
-            // No answer to a direct sale: the card may have been charged. The attempt
-            // is kept without a gateway id, so no new sale is sent for this payment;
-            // a signed gateway notification can still bring the id.
-            if (!empty($directSaleSent) && ctype_digit((string)$orderId)) {
-                self::ensurePaymentsTable();
-                $attemptPaymentId = $payment && (int)$payment->getId() > 0 ? (int)$payment->getId() : 'NULL';
-                \Bitrix\Main\Application::getConnection()->query(
-                    'INSERT INTO `payneteasy_payments` (`paynet_order_id`, `merchant_order_id`, `payment_id`) VALUES (0, '.(int)$orderId.', '.$attemptPaymentId.')'
-                );
-                throw new Exception("Результат оплаты пока неизвестен. Не оплачивайте заказ повторно: обратитесь в магазин, он проверит платёж.");
+            // A direct sale that left without an answer: the card may have been charged. The
+            // attempt stays without a gateway id, so no new sale is sent for this payment
+            // until a signed gateway notification brings the id or the marker expires.
+            // A request that did not leave (address, DNS, connection, TLS, gateway refusal)
+            // leaves no marker: the customer can pay again.
+            if (!empty($markerId)) {
+                // Only a transport exception that says the request left keeps the marker
+                // (the sale call itself may have returned and a later step failed: then it left)
+                $requestSent = $e instanceof PaynetEasyException
+                    ? ($e->getContext()['request_sent'] ?? true) !== false
+                    : $saleCalled;
+                if ($requestSent) {
+                    throw new Exception(self::UNKNOWN_RESULT_TEXT);
+                }
+                self::removeSaleMarker($markerId);
             }
 
             throw new Exception("Запрос не достиг адресата. Повторите попытку позднее.");
@@ -313,6 +331,22 @@ class PaynetHandler
         if (isset($response['merchant-order-id']))
         $merchant_order_id = $response['merchant-order-id'];
 
+        if (isset($paynet_order_id) && !isset($merchant_order_id) && ctype_digit((string)$paynet_order_id)) {
+            // The gateway answered with its id: the order is ours
+            $merchant_order_id = (string)(int)$orderId;
+        }
+
+        if (!empty($markerId) && !(isset($paynet_order_id, $merchant_order_id)
+            && ctype_digit((string)$paynet_order_id) && ctype_digit((string)$merchant_order_id))) {
+            if (in_array(trim((string)($response['type'] ?? '')), ['error', 'validation-error'], true)) {
+                // The gateway refused the sale: nothing was charged
+                self::removeSaleMarker($markerId);
+            } else {
+                // An answer without a payment id: the sale may have been made
+                throw new Exception(self::UNKNOWN_RESULT_TEXT);
+            }
+        }
+
         if (isset($paynet_order_id, $merchant_order_id) && ctype_digit((string)$paynet_order_id) && ctype_digit((string)$merchant_order_id)) {
             // Gateway ids may exceed the 32-bit range: keep them as digit strings
             $paynet_order_id = (string)$paynet_order_id;
@@ -323,6 +357,17 @@ class PaynetHandler
             $redirect = isset($response['redirect-url']) ? $connection->getSqlHelper()->forSql(substr(trim((string)$response['redirect-url']), 0, 1024)) : '';
             $attemptPaymentId = $paymentId > 0 ? $paymentId : 'NULL';
             $sql = "INSERT INTO `payneteasy_payments` (`paynet_order_id`, `merchant_order_id`, `payment_id`, `redirect_url`) VALUES ($paynet_order_id, $merchant_order_id, $attemptPaymentId, '$redirect')";
+            if (!empty($markerId)) {
+                // The marker of this sale gets the gateway id
+                $connection->query("UPDATE `payneteasy_payments` SET `paynet_order_id`=$paynet_order_id, `redirect_url`='$redirect', `final_status`=NULL WHERE `id`=".(int)$markerId." AND `paynet_order_id`=0");
+                if ($connection->getAffectedRowsCount() > 0) {
+                    $sql = '';
+                }
+                // else: a gateway notification gave the marker an id meanwhile, this sale gets its own row
+            }
+            if ($sql === '') {
+                return $response;
+            }
 
 //            $sql = "INSERT INTO payneteasy_payments (paynet_order_id, merchant_order_id)
 //SELECT * FROM (SELECT $paynet_order_id, $merchant_order_id) AS tmp
@@ -377,7 +422,7 @@ class PaynetHandler
             // check all of them, an approved attempt wins, then a processing one
             self::ensurePaymentsTable();
             $connection = \Bitrix\Main\Application::getConnection();
-            $sql = 'SELECT `id`, `paynet_order_id`, `final_status` FROM `payneteasy_payments` WHERE '.self::getAttemptsCondition($orderId, $paymentId, $legacyRows).' ORDER BY `id` DESC LIMIT 20';
+            $sql = 'SELECT `id`, `paynet_order_id`, `final_status`, `payment_id`, (`created_at` < (NOW() - INTERVAL '.(int)self::UNKNOWN_MINUTES.' MINUTE)) AS `expired` FROM `payneteasy_payments` WHERE '.self::getAttemptsCondition($orderId, $paymentId, $legacyRows).' ORDER BY `id` DESC LIMIT 20';
             $result = $connection->query($sql);
 
             $actionUrl = $params['PAYNET_LIVE_URL'];
@@ -392,7 +437,28 @@ class PaynetHandler
             while ($row = $result->fetch()) {
                 // A direct sale without an answer: there is no gateway id to ask about
                 if ((string)$row['paynet_order_id'] === '0') {
-                    $unknown = true;
+                    if (trim((string)($row['final_status'] ?? '')) === 'expired') {
+                        continue;
+                    }
+                    if (empty($row['expired'])) {
+                        $unknown = true;
+                        continue;
+                    }
+                    // No gateway notification brought the id in time: the order can be paid
+                    // again, the merchant checks the gateway account for a payment of this attempt
+                    $connection->query('UPDATE `payneteasy_payments` SET `final_status`=\'expired\' WHERE `id`='.(int)$row['id'].' AND `paynet_order_id`=0 AND (`final_status` IS NULL OR `final_status`<>\'expired\')');
+                    if ($connection->getAffectedRowsCount() < 1) {
+                        // Another request expired it first or a notification brought the id
+                        continue;
+                    }
+                    self::$logger->error("Order {$orderId}: the result of a direct sale stayed unknown for ".self::UNKNOWN_MINUTES.' minutes, the order can be paid again');
+                    self::notifyMerchant(
+                        $orderId,
+                        $row['payment_id'] ?? null,
+                        'PaynetEasy: the result of a card payment attempt stayed unknown, the order can be paid again.'
+                        .' Check the PaynetEasy back office for a payment of this order before shipping it.',
+                        'PAYNET_RESULT_UNKNOWN'
+                    );
                     continue;
                 }
 
@@ -720,6 +786,91 @@ class PaynetHandler
     }
 
     /**
+     * Records a direct sale attempt before the request leaves: a row without a gateway id.
+     *
+     * @return int Row id; an exception when the attempt cannot be recorded
+     */
+    private static function insertSaleMarker($orderId, $payment)
+    {
+        if (!ctype_digit((string)$orderId)) {
+            throw new PaynetEasyException('Invalid order id', ['request_sent' => false]);
+        }
+        self::ensurePaymentsTable();
+        $connection = \Bitrix\Main\Application::getConnection();
+        $attemptPaymentId = $payment && (int)$payment->getId() > 0 ? (int)$payment->getId() : 'NULL';
+        $connection->query(
+            'INSERT INTO `payneteasy_payments` (`paynet_order_id`, `merchant_order_id`, `payment_id`) VALUES (0, '.(int)$orderId.', '.$attemptPaymentId.')'
+        );
+
+        $id = (int)$connection->getInsertedId();
+        if ($id <= 0) {
+            $row = $connection->query('SELECT LAST_INSERT_ID() AS `id`')->fetch();
+            $id = $row ? (int)$row['id'] : 0;
+        }
+        if ($id <= 0) {
+            // The row just written must not stay as a marker of a sale that is not sent
+            $connection->query('DELETE FROM `payneteasy_payments` WHERE `merchant_order_id`='.(int)$orderId.' AND `paynet_order_id`=0 AND `created_at` >= (NOW() - INTERVAL 1 MINUTE) ORDER BY `id` DESC LIMIT 1');
+            // Without the marker a lost answer could not be told from a failure: no sale is sent
+            throw new PaynetEasyException('The payment attempt could not be recorded', ['request_sent' => false]);
+        }
+
+        return $id;
+    }
+
+    /**
+     * Removes the marker of a sale that did not leave or was refused by the gateway.
+     */
+    private static function removeSaleMarker($markerId)
+    {
+        \Bitrix\Main\Application::getConnection()->query(
+            'DELETE FROM `payneteasy_payments` WHERE `id`='.(int)$markerId.' AND `paynet_order_id`=0'
+        );
+    }
+
+    /**
+     * TRUE while a direct sale without an answer blocks a new payment of this payment.
+     */
+    public static function hasUnknownAttempt($orderId, $paymentId = null, $legacyRows = true)
+    {
+        if (!ctype_digit((string)$orderId) || (int)$orderId <= 0) {
+            return false;
+        }
+        try {
+            self::ensurePaymentsTable();
+
+            return (bool)\Bitrix\Main\Application::getConnection()->query(
+                'SELECT `id` FROM `payneteasy_payments` WHERE '.self::getAttemptsCondition($orderId, $paymentId, $legacyRows)
+                .' AND `paynet_order_id`=0 AND (`final_status` IS NULL OR `final_status`<>\'expired\')'
+                .' AND `created_at` >= (NOW() - INTERVAL '.(int)self::UNKNOWN_MINUTES.' MINUTE) LIMIT 1'
+            )->fetch();
+        } catch (\Throwable $e) {
+            // A page view must not fail on this check; the sale itself is guarded by the marker
+            return false;
+        }
+    }
+
+    /**
+     * Tells the merchant (a marker on the order) to check the gateway account.
+     */
+    private static function notifyMerchant($orderId, $paymentId, $text, $code)
+    {
+        try {
+            $order = \Bitrix\Sale\Order::load((int)$orderId);
+            if (!$order) {
+                return;
+            }
+            $payment = (int)$paymentId > 0 ? $order->getPaymentCollection()->getItemById((int)$paymentId) : null;
+            $warning = new \Bitrix\Sale\Result();
+            $warning->addWarning(new \Bitrix\Sale\ResultWarning($text, $code));
+            \Bitrix\Sale\EntityMarker::addMarker($order, $payment ?: $order, $warning);
+            // The flag that shows the order in the admin list as having a problem
+            \Bitrix\Sale\Internals\OrderTable::update((int)$orderId, ['MARKED' => 'Y']);
+        } catch (\Throwable $e) {
+            self::$logger->error("Order {$orderId}: the merchant notice was not added: " . $e->getMessage());
+        }
+    }
+
+    /**
      * Brings the payments table of earlier versions up to date:
      * a key for the attempt order and 64-bit gateway ids.
      */
@@ -752,6 +903,10 @@ class PaynetHandler
         if (!isset($columns['final_status'])) {
             // Declined attempts keep their status: the gateway is not asked about them again
             $connection->query('ALTER TABLE `payneteasy_payments` ADD `final_status` varchar(16) DEFAULT NULL');
+        }
+        if (!isset($columns['created_at'])) {
+            // The marker of a sale without an answer expires: its age is needed
+            $connection->query('ALTER TABLE `payneteasy_payments` ADD `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP');
         }
         if (!isset($columns['payment_id'])) {
             // The Bitrix payment of the attempt: an order may have several payments
@@ -816,7 +971,8 @@ class PaynetHandler
         self::ensurePaymentsTable();
         $connection = \Bitrix\Main\Application::getConnection();
         $condition = self::getAttemptsCondition((int)$orderId, $paymentId);
-        $marker = $connection->query('SELECT `id` FROM `payneteasy_payments` WHERE '.$condition.' AND `paynet_order_id`=0 ORDER BY `id` DESC LIMIT 1')->fetch();
+        // Also an expired marker: a late approval of that attempt must not stay unseen
+        $marker = $connection->query('SELECT `id`, `final_status` FROM `payneteasy_payments` WHERE '.$condition.' AND `paynet_order_id`=0 ORDER BY `id` DESC LIMIT 1')->fetch();
         $known = $connection->query('SELECT `id` FROM `payneteasy_payments` WHERE merchant_order_id='.(int)$orderId.' AND `paynet_order_id`='.$paynetOrderId.' LIMIT 1')->fetch();
         if (!$marker || $known) {
             return;
@@ -838,7 +994,12 @@ class PaynetHandler
         );
         if (trim((string)($status['merchant-order-id'] ?? '')) === (string)(int)$orderId
             && trim((string)($status['paynet-order-id'] ?? '')) === $paynetOrderId) {
-            $connection->query('UPDATE `payneteasy_payments` SET `paynet_order_id`='.$paynetOrderId.' WHERE `id`='.(int)$marker['id']);
+            $connection->query('UPDATE `payneteasy_payments` SET `paynet_order_id`='.$paynetOrderId.', `final_status`=NULL WHERE `id`='.(int)$marker['id'].' AND `paynet_order_id`=0');
+            if (trim((string)($marker['final_status'] ?? '')) === 'expired') {
+                self::$logger = PaynetEasyLogger::getInstance();
+                self::$logger->error("Order {$orderId}: the gateway brought the id {$paynetOrderId} of an attempt that had expired: check the order for a double payment");
+                self::notifyMerchant($orderId, $paymentId, 'PaynetEasy: a card payment attempt that had expired was confirmed later (gateway id '.$paynetOrderId.'). Check the order for a double payment.', 'PAYNET_LATE_PAYMENT');
+            }
         }
     }
 
@@ -991,7 +1152,15 @@ class PaynetHandler
             @copy($source, $target);
         }
 
-        return is_file($target) && md5_file($source) === md5_file($target);
+        if (!is_file($target)) {
+            return false;
+        }
+        if (md5_file($source) === md5_file($target)) {
+            return true;
+        }
+        // A copy that cannot be replaced (read-only directory) is used only if it is a
+        // card script that keeps the card out of the request log (a very old one would not)
+        return $name !== 'payneteasy_3ds.php' || strpos((string)file_get_contents($target), 'PAYNETEASY_CARD') !== false;
     }
 
     /**

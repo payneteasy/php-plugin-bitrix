@@ -99,60 +99,99 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
                 'ERROR' => 'PROCESSING',
                 'NOTICE' => 'PROCESSING',
                 'ORDER_ID' => $orderId,
-                'WINDOW' => true,
+                'WINDOW' => $isResultPage,
             ]);
             return $this->showTemplate($payment, "template");
         }
 
         $redirectUrl = '';
+        // The payment block is shown again when the customer reloads: no gateway error
+        // text reaches the page, the details go to the log
+        $failure = false;
         if ($this->params['PAYNET_PAYMENT_METHOD'] == 'form') {
-            // The form of the previous attempt still waits for the card: use it,
-            // do not start another sale for the same order
-            $redirectUrl = PaynetHandler::getOpenPaymentForm($this->params, $orderId, $payment->getId(), $this->useLegacyAttempts($payment));
-            if ($redirectUrl === null && isset($orderId)) {
-                // An earlier form may be paid already, with the result not recorded
-                // yet, or its status may not be known now: then no new form is made
-                try {
-                    $prior = trim((string)($this->getOrderStatus($payment, $orderId)['status'] ?? ''));
-                } catch (\Exception $e) {
-                    $prior = PaynetHandler::STATUS_UNKNOWN;
+            // Two views of the block at the same time must not create two forms
+            if (!PaynetHandler::lockOrder($orderId)) {
+                $this->logger->error("Order {$orderId}: another request is processing the order, no payment form made");
+                $this->setExtraParams([
+                    'ERROR' => 'PROCESSING',
+                    'NOTICE' => 'PROCESSING',
+                    'ORDER_ID' => $orderId,
+                    'WINDOW' => $isResultPage,
+                ]);
+                return $this->showTemplate($payment, "template");
+            }
+            try {
+                // The form of the previous attempt still waits for the card: use it,
+                // do not start another sale for the same order
+                $redirectUrl = PaynetHandler::getOpenPaymentForm($this->params, $orderId, $payment->getId(), $this->useLegacyAttempts($payment));
+                if ($redirectUrl === null && isset($orderId)) {
+                    // An earlier form may be paid already, with the result not recorded
+                    // yet, or its status may not be known now: then no new form is made
+                    try {
+                        $prior = trim((string)($this->getOrderStatus($payment, $orderId)['status'] ?? ''));
+                    } catch (\Throwable $e) {
+                        $prior = PaynetHandler::STATUS_UNKNOWN;
+                    }
+                    if (in_array($prior, ['approved', 'processing', PaynetHandler::STATUS_UNKNOWN], true)) {
+                        $this->logger->error("Order {$orderId}: an earlier payment attempt is {$prior}, no new payment form");
+                        $this->setExtraParams([
+                            'ERROR' => 'PROCESSING',
+                            'NOTICE' => 'PROCESSING',
+                            'ORDER_ID' => $orderId,
+                            'WINDOW' => $isResultPage,
+                        ]);
+                        return $this->showTemplate($payment, "template");
+                    }
+                    $paynetPaymentResponse = $PaynetHandler->getPaynetPaymentResponse(
+                        $this->order,
+                        $this->params,
+                        $orderId,
+                        $payment
+                    );
+                    $redirectUrl = $paynetPaymentResponse['redirect-url'] ?? '';
                 }
-                if (in_array($prior, ['approved', 'processing', PaynetHandler::STATUS_UNKNOWN], true)) {
-                    $this->logger->error("Order {$orderId}: an earlier payment attempt is {$prior}, no new payment form");
+            } catch (\Throwable $e) {
+                $this->logger->error("Order {$orderId}: the payment form was not made: " . $e->getMessage());
+                $failure = true;
+            } finally {
+                PaynetHandler::unlockOrder($orderId);
+            }
+        } elseif ($this->params['PAYNET_PAYMENT_METHOD'] == 'direct') {
+            try {
+                // A card payment without an answer is not repeated: the customer is told so
+                // here, before the card is asked for again
+                if (PaynetHandler::hasUnknownAttempt($orderId, $payment->getId(), $this->useLegacyAttempts($payment))) {
                     $this->setExtraParams([
-                        'ERROR' => 'PROCESSING',
-                        'NOTICE' => 'PROCESSING',
+                        'ERROR' => 'UNKNOWN',
+                        'NOTICE' => 'UNKNOWN',
                         'ORDER_ID' => $orderId,
-                        'WINDOW' => true,
+                        'WINDOW' => $isResultPage,
                     ]);
                     return $this->showTemplate($payment, "template");
                 }
-                $paynetPaymentResponse = $PaynetHandler->getPaynetPaymentResponse(
-                    $this->order,
-                    $this->params,
-                    $orderId,
-                    $payment
-                );
-                $redirectUrl = $paynetPaymentResponse['redirect-url'] ?? '';
-            }
-        } elseif ($this->params['PAYNET_PAYMENT_METHOD'] == 'direct') {
-            // The card form names the payment: an order may have several payments
-            $formQuery = '?ORDER_ID='.(int)$orderId.'&PAYNET_PAYMENT='.(int)$payment->getId();
-            $callbackUrl = '/bitrix/tools/sale_ps_result.php'.$formQuery;
-            // The card form is always sent over https, whatever the scheme of this request
-            $protocol = 'https';
-            $host = \Paynet\Pay\PaynetHandler::getSiteHost();
-            $redirectUrl = "{$protocol}://{$host}{$callbackUrl}";
-            // The form goes to the module's own script in /bitrix/tools/: it takes the
-            // card out of the request that the Bitrix payment handler writes to its log
-            if (PaynetHandler::ensureCardScript()) {
-                $redirectUrl = '/bitrix/tools/payneteasy_3ds.php'.$formQuery;
-                $redirectUrl = "{$protocol}://{$host}{$redirectUrl}";
+                // The card form names the payment: an order may have several payments
+                $formQuery = '?ORDER_ID='.(int)$orderId.'&PAYNET_PAYMENT='.(int)$payment->getId();
+                $protocol = 'https';
+                $host = \Paynet\Pay\PaynetHandler::getSiteHost();
+                // The form goes to the module's own script in /bitrix/tools/: it takes the
+                // card out of the request that the Bitrix payment handler writes to its log.
+                // Without that script the card would reach the log: no card form is shown.
+                if (PaynetHandler::ensureCardScript()) {
+                    $redirectUrl = "{$protocol}://{$host}/bitrix/tools/payneteasy_3ds.php".$formQuery;
+                } else {
+                    $this->logger->error("Order {$orderId}: /bitrix/tools/payneteasy_3ds.php is missing and could not be copied, the card form is not shown. Copy install/bitrix/tools/payneteasy_3ds.php to /bitrix/tools/");
+                    $failure = true;
+                }
+            } catch (\Throwable $e) {
+                $this->logger->error("Order {$orderId}: the card form was not prepared: " . $e->getMessage());
+                $failure = true;
             }
         }
 
         $requestError = 'OK';
-        if (isset($paynetPaymentResponse['error-code']) && $paynetPaymentResponse['error-code'] > 0) {
+        if ($failure) {
+            $requestError = 'GLOBAL';
+        } elseif (isset($paynetPaymentResponse['error-code']) && $paynetPaymentResponse['error-code'] > 0) {
             $requestError = 'REQUEST';
         }
 
@@ -171,6 +210,14 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
         // Back from the payment form, but the order is not paid
         if ($isResultPage) {
             $args['NOTICE'] = $this->order->getField('STATUS_ID') === 'VP' ? 'PROCESSING' : 'NOT_PAID';
+            if ($args['NOTICE'] === 'NOT_PAID' && $contextRequest->getQuery('PAYNET_NOTICE') === 'PROCESSING') {
+                $args['NOTICE'] = 'PROCESSING';
+                $args['ERROR'] = 'PROCESSING';
+            }
+            if ($args['NOTICE'] === 'NOT_PAID' && PaynetHandler::hasUnknownAttempt($orderId, $payment->getId(), $this->useLegacyAttempts($payment))) {
+                $args['NOTICE'] = 'UNKNOWN';
+                $args['ERROR'] = 'UNKNOWN';
+            }
             $args['ORDER_ID'] = $orderId;
         }
 
@@ -217,7 +264,13 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
 
         // Anyone can open this address: a request that is not a signed gateway
         // notification asks the gateway only within a limit per client address
-        if (!PaynetHandler::isSignedCallback($this->params, $shopOrderId, $request) && !PaynetHandler::mayAskGateway()) {
+        try {
+            $mayAsk = PaynetHandler::isSignedCallback($this->params, $shopOrderId, $request) || PaynetHandler::mayAskGateway();
+        } catch (\Throwable $e) {
+            $this->logger->error("Order {$shopOrderId}: the request limit check failed: " . $e->getMessage());
+            $mayAsk = PaynetHandler::isSignedCallback($this->params, $shopOrderId, $request);
+        }
+        if (!$mayAsk) {
             $this->logger->error("Order {$shopOrderId}: too many requests from the client address, the gateway is not asked");
             LocalRedirect($failUrl, true);
             return false;
@@ -233,6 +286,9 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
 
         $status = '';
         $html = '';
+        // The 3-D Secure page is only for the request that carried the card of the customer
+        $cardSent = false;
+        $cardResultUnknown = false;
         try {
             // The order may have been changed while waiting for the lock: read it again
             $paymentId = $payment->getId();
@@ -273,6 +329,7 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
                         $shopOrderId,
                         $payment
                     );
+                    $cardSent = true;
                     $this->logger->debug(
                         __FUNCTION__ . ' > direct: ', [
                         'arguments' => [
@@ -294,8 +351,21 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
             $status = $this->applyPaymentStatus($order, $payment, $paynetStatusOrder, $shopOrderId);
 
             // The gateway asks for 3-D Secure: show its page, it returns the customer here
-            if ($isDirect && $status === 'processing' && !empty($paynetStatusOrder['html'])) {
+            if ($cardSent && $status === 'processing' && !empty($paynetStatusOrder['html'])) {
                 $html = $paynetStatusOrder['html'];
+            }
+        } catch (\Throwable $e) {
+            // The customer sees the result page, not an error page; the details are in the log
+            $this->logger->error("Order {$shopOrderId}: the request was not completed: " . $e->getMessage());
+            // A signed gateway notification gets an error answer: the gateway repeats it
+            if (PaynetHandler::isSignedCallback($this->params, $shopOrderId, $request)) {
+                throw $e;
+            }
+            $status = '';
+            $html = '';
+            // The sale of this request got its id but the status is not known: not "pay again"
+            if ($cardSent) {
+                $cardResultUnknown = true;
             }
         } finally {
             PaynetHandler::unlockOrder($shopOrderId);
@@ -308,6 +378,10 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
 
         // Show the result page (for a payment in progress: "being processed";
         // redirecting back to this handler would loop while the gateway keeps the status)
+        if ($cardResultUnknown) {
+            // Only a text on the result page: the payment of this request is being processed
+            $failUrl .= '&PAYNET_NOTICE=PROCESSING';
+        }
         LocalRedirect(in_array($status, ['approved', 'processing'], true) ? $successUrl : $failUrl, true);
 
         return false;

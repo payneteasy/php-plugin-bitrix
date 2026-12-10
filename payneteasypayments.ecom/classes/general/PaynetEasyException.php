@@ -4,7 +4,7 @@ namespace Paynet\Pay;
 
 class PaynetEasyException extends \Exception 
 {
-    private array $context = [];
+    private $context = [];
 
     public function __construct(
         string $message, 

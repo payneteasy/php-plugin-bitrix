@@ -22,5 +22,6 @@ $MESS = [
     'PAYNET_TEMPLATE_PERSONAL_LINK' => 'Перейти в личный кабинет',
     'PAYNET_TEMPLATE_NOTICE_NOT_PAID' => 'Оплата заказа №#ORDER_ID# не прошла. Вы можете повторить оплату.',
     'PAYNET_TEMPLATE_NOTICE_PROCESSING' => 'Платёж по заказу №#ORDER_ID# обрабатывается. Обновите страницу через минуту.',
+    'PAYNET_TEMPLATE_NOTICE_UNKNOWN' => 'Результат оплаты заказа №#ORDER_ID# пока неизвестен. Не оплачивайте повторно: магазин проверит платёж.',
     'PAYNET_TEMPLATE_REFRESH_LINK' => 'Обновить страницу',
 ];

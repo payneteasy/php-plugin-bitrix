@@ -183,6 +183,10 @@ class PaynetHandler
         $returnUrl = self::ensureReturnScript()
             ? '/bitrix/tools/payneteasy_return.php?ORDER_ID='.(int)$orderId.$paymentQuery
             : $callbackUrl;
+        // The gateway signs the customer return like its notification: only this flag tells
+        // the notification apart (added after the return address is taken, so the customer
+        // return never carries it)
+        $callbackUrl .= '&PAYNET_CALLBACK=1';
         $successUrl = $returnUrl;
         $failUrl = $returnUrl;
 

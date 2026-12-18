@@ -158,8 +158,30 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
             }
         } elseif ($this->params['PAYNET_PAYMENT_METHOD'] == 'direct') {
             try {
-                // A card payment without an answer is not repeated: the customer is told so
-                // here, before the card is asked for again
+                // A card payment without an answer: the gateway is asked for it by the order number
+                // (getOrderStatus). A sale found there that is approved or in progress is not paid
+                // again; without a result the customer is told so, before the card is asked for again
+                if (PaynetHandler::hasUnknownAttempt($orderId, $payment->getId(), $this->useLegacyAttempts($payment))) {
+                    $prior = PaynetHandler::STATUS_UNKNOWN;
+                    if (PaynetHandler::lockOrder($orderId)) {
+                        try {
+                            $prior = trim((string)($this->getOrderStatus($payment, $orderId)['status'] ?? ''));
+                        } catch (\Throwable $e) {
+                            $prior = PaynetHandler::STATUS_UNKNOWN;
+                        } finally {
+                            PaynetHandler::unlockOrder($orderId);
+                        }
+                    }
+                    if (in_array($prior, ['approved', 'processing'], true)) {
+                        $this->setExtraParams([
+                            'ERROR' => 'PROCESSING',
+                            'NOTICE' => 'PROCESSING',
+                            'ORDER_ID' => $orderId,
+                            'WINDOW' => $isResultPage,
+                        ]);
+                        return $this->showTemplate($payment, "template");
+                    }
+                }
                 if (PaynetHandler::hasUnknownAttempt($orderId, $payment->getId(), $this->useLegacyAttempts($payment))) {
                     $this->setExtraParams([
                         'ERROR' => 'UNKNOWN',

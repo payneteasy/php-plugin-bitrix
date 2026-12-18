@@ -426,7 +426,7 @@ class PaynetHandler
             // check all of them, an approved attempt wins, then a processing one
             self::ensurePaymentsTable();
             $connection = \Bitrix\Main\Application::getConnection();
-            $sql = 'SELECT `id`, `paynet_order_id`, `final_status`, `payment_id`, (`created_at` < (NOW() - INTERVAL '.(int)self::UNKNOWN_MINUTES.' MINUTE)) AS `expired` FROM `payneteasy_payments` WHERE '.self::getAttemptsCondition($orderId, $paymentId, $legacyRows).' ORDER BY `id` DESC LIMIT 20';
+            $sql = 'SELECT `id`, `paynet_order_id`, `final_status`, `payment_id`, UNIX_TIMESTAMP(`created_at`) AS `created_ts`, (`created_at` < (NOW() - INTERVAL '.(int)self::UNKNOWN_MINUTES.' MINUTE)) AS `expired` FROM `payneteasy_payments` WHERE '.self::getAttemptsCondition($orderId, $paymentId, $legacyRows).' ORDER BY `id` DESC LIMIT 20';
             $result = $connection->query($sql);
 
             $actionUrl = $params['PAYNET_LIVE_URL'];
@@ -444,26 +444,37 @@ class PaynetHandler
                     if (trim((string)($row['final_status'] ?? '')) === 'expired') {
                         continue;
                     }
-                    if (empty($row['expired'])) {
+                    // The gateway is asked for the sale by the order number: a sale found there
+                    // takes the mark and is checked below like any other attempt
+                    $found = self::lookupLostSale($params, $orderId, $row, $paynetRequest, $sandbox, $actionUrl);
+                    $justAttached = false;
+                    if ($found !== null && $found !== 'none') {
+                        $row['paynet_order_id'] = $found;
+                        $justAttached = true;
+                    } elseif (empty($row['expired'])) {
                         $unknown = true;
                         continue;
-                    }
-                    // No gateway notification brought the id in time: the order can be paid
-                    // again, the merchant checks the gateway account for a payment of this attempt
-                    $connection->query('UPDATE `payneteasy_payments` SET `final_status`=\'expired\' WHERE `id`='.(int)$row['id'].' AND `paynet_order_id`=0 AND (`final_status` IS NULL OR `final_status`<>\'expired\')');
-                    if ($connection->getAffectedRowsCount() < 1) {
-                        // Another request expired it first or a notification brought the id
+                    } else {
+                        // No sale in the gateway, or (no usable answer) no gateway notification
+                        // brought the id in time: the order can be paid again, the merchant checks
+                        // the gateway account for a payment of this attempt
+                        $connection->query('UPDATE `payneteasy_payments` SET `final_status`=\'expired\' WHERE `id`='.(int)$row['id'].' AND `paynet_order_id`=0 AND (`final_status` IS NULL OR `final_status`<>\'expired\')');
+                        if ($connection->getAffectedRowsCount() < 1) {
+                            // Another request expired it first or a notification brought the id
+                            continue;
+                        }
+                        self::$logger->error("Order {$orderId}: the result of a direct sale stayed unknown for ".self::UNKNOWN_MINUTES.' minutes, the order can be paid again');
+                        self::notifyMerchant(
+                            $orderId,
+                            $row['payment_id'] ?? null,
+                            $found === 'none'
+                                ? 'PaynetEasy: a card payment request of this order got no answer, and the gateway has no payment of it. The order can be paid again.'
+                                : 'PaynetEasy: the result of a card payment attempt stayed unknown, the order can be paid again.'
+                                    .' Check the PaynetEasy back office for a payment of this order before shipping it.',
+                            'PAYNET_RESULT_UNKNOWN'
+                        );
                         continue;
                     }
-                    self::$logger->error("Order {$orderId}: the result of a direct sale stayed unknown for ".self::UNKNOWN_MINUTES.' minutes, the order can be paid again');
-                    self::notifyMerchant(
-                        $orderId,
-                        $row['payment_id'] ?? null,
-                        'PaynetEasy: the result of a card payment attempt stayed unknown, the order can be paid again.'
-                        .' Check the PaynetEasy back office for a payment of this order before shipping it.',
-                        'PAYNET_RESULT_UNKNOWN'
-                    );
-                    continue;
                 }
 
                 // An attempt the gateway has already declined does not change any more:
@@ -504,6 +515,15 @@ class PaynetHandler
                 ]);
 
                 $attemptStatus = trim((string)($attempt['status'] ?? ''));
+
+                // A sale found by the order number a moment ago stays unknown until its own status
+                // is clear: an unclear answer must not allow a second sale
+                if (!empty($justAttached) && !in_array($attemptStatus, array_merge(['approved', 'refunded', 'processing'], self::FINAL_DECLINED), true)) {
+                    $justAttached = false;
+                    $unknown = true;
+                    continue;
+                }
+                $justAttached = false;
 
                 // The gateway status must belong to this order before it is used:
                 // the merchant order id returned by the gateway is compared with the Bitrix order id
@@ -819,6 +839,91 @@ class PaynetHandler
         }
 
         return $id;
+    }
+
+    /**
+     * A direct sale of the order without an answer (a marker without a gateway id): the gateway
+     * is asked for the sale by the order number (a status request without the gateway id).
+     * Returns the gateway id of a sale of this order that the order does not know yet, of the
+     * amount and currency of the payment, a sale operation created around the time of the
+     * marker: the marker takes it. Returns 'none' when the gateway has no other sale of the
+     * order (ORDER_NOT_FOUND, or the only sale is an attempt the order knows: several sales are
+     * answered without an id), null for any other answer.
+     */
+    private static function lookupLostSale($params, $orderId, array $row, $paynetRequest, $sandbox, $actionUrl)
+    {
+        try {
+            $connection = \Bitrix\Main\Application::getConnection();
+            $login = (string)$params['PAYNET_LOGIN'];
+            $data = ['login' => $login, 'client_orderid' => (string)(int)$orderId];
+            $data['control'] = sha1($login . (int)$orderId . $params['PAYNET_CONTROL_KEY']);
+            $answer = (array)$paynetRequest->status($data, $params['PAYNET_PAYMENT_METHOD'], $sandbox, $actionUrl, $params['PAYNET_ENDPOINT_ID']);
+        } catch (\Throwable $e) {
+            self::$logger->error("Order {$orderId}: the sale was not looked up by the order number (" . get_class($e) . ')');
+            return null;
+        }
+
+        $field = function ($name) use ($answer) {
+            return isset($answer[$name]) && is_scalar($answer[$name]) ? trim((string)$answer[$name]) : '';
+        };
+        if ($field('merchant-order-id') !== (string)(int)$orderId) {
+            return null;
+        }
+
+        $paynetOrderId = $field('paynet-order-id');
+        $valid = (bool)preg_match('/^[1-9][0-9]{0,18}$/', $paynetOrderId);
+        $known = $valid && $connection->query('SELECT `id` FROM `payneteasy_payments` WHERE `merchant_order_id`='.(int)$orderId.' AND `paynet_order_id`='.$paynetOrderId.' LIMIT 1')->fetch();
+
+        // Several payments of the order with a sale without an answer: the order number does not
+        // tell which of them the found sale belongs to
+        $marks = $valid ? $connection->query('SELECT COUNT(*) AS `c` FROM `payneteasy_payments` WHERE `merchant_order_id`='.(int)$orderId
+            .' AND `paynet_order_id`=0 AND (`final_status` IS NULL OR `final_status`<>\'expired\')')->fetch() : null;
+        if ($valid && !$known && (int)($marks['c'] ?? 0) > 1) {
+            self::$logger->error("Order {$orderId}: the payment {$paynetOrderId} found by the order number may belong to several payments of the order, not attached");
+            return null;
+        }
+
+        if ($valid && !$known) {
+            // The same order number may belong to another shop on the endpoint or to an old
+            // database: only the sale of the amount and currency of this payment, created around
+            // the time of the marker, is taken (the gateway gives the time with its zone)
+            $created = strtotime($field('transaction-date'));
+            $since = (int)($row['created_ts'] ?? 0);
+            $amount = null;
+            $currency = '';
+            try {
+                $order = \Bitrix\Sale\Order::load((int)$orderId);
+                $payment = ($order && (int)($row['payment_id'] ?? 0) > 0) ? $order->getPaymentCollection()->getItemById((int)$row['payment_id']) : null;
+                if ($order) {
+                    $amount = (float)($payment ? $payment->getSum() : $order->getPrice());
+                    $currency = (string)(($payment && $payment->getField('CURRENCY')) ? $payment->getField('CURRENCY') : $order->getCurrency());
+                }
+            } catch (\Throwable $e) {
+                $amount = null;
+            }
+            if ($amount === null || $since <= 0 || strtolower($field('transaction-type')) !== 'sale'
+                || !is_numeric($field('amount')) || (int)round((float)$field('amount') * 100) !== (int)round($amount * 100)
+                || $currency === '' || strtoupper($field('currency')) !== strtoupper($currency)
+                || !$created || $created < $since - 600 || $created > $since + 3600) {
+                self::$logger->error("Order {$orderId}: the payment {$paynetOrderId} found by the order number is not the sale of this order (operation, amount, currency or time), not attached");
+                return null;
+            }
+
+            $connection->query('UPDATE `payneteasy_payments` SET `paynet_order_id`='.$paynetOrderId.', `final_status`=NULL WHERE `id`='.(int)$row['id'].' AND `paynet_order_id`=0');
+            if ($connection->getAffectedRowsCount() < 1) {
+                return null;
+            }
+            self::notifyMerchant($orderId, $row['payment_id'] ?? null, 'PaynetEasy: the card payment '.$paynetOrderId.' of this order, whose request got no answer, was found in the gateway and attached to the order.', 'PAYNET_LOST_SALE_FOUND');
+
+            return $paynetOrderId;
+        }
+
+        if ($known || ($field('status') === 'error' && $field('error-message') === 'ORDER_NOT_FOUND')) {
+            return 'none';
+        }
+        self::$logger->error("Order {$orderId}: the sale was not found by the order number: " . preg_replace('/[^A-Za-z0-9_ .:-]/', '', substr($field('status') . ' ' . $field('error-message'), 0, 120)));
+
+        return null;
     }
 
     /**

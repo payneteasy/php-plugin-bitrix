@@ -20,5 +20,8 @@ if (!ctype_digit($orderId)) {
     exit;
 }
 
+// The result handler tells the customer return from a gateway notification by this mark
+$query['PAYNET_RETURN'] = '1';
+
 header('Location: /bitrix/tools/sale_ps_result.php?' . http_build_query($query), true, 303);
 exit;

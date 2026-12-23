@@ -12,6 +12,11 @@ if (!defined('B_PROLOG_INCLUDED') || B_PROLOG_INCLUDED !== true) {
     die();
 }
 
+// The module tables are brought up to date once (the payment requests only check them)
+if (\Bitrix\Main\Loader::includeModule('payneteasypayments.ecom')) {
+    \Paynet\Pay\PaynetHandler::upgradeSchema();
+}
+
 $debugMode = \Bitrix\Sale\BusinessValue::get('PAYNET_DEBUG_MODE');
 
 $debug = new Paynet\Pay\paynetDebug();

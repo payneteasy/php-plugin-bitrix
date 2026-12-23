@@ -94,8 +94,14 @@ class payneteasypayments_ecom extends CModule
             $this->InstallOrderStatus();
 
             $connection = \Bitrix\Main\Application::getConnection();
-            $sql = "CREATE TABLE IF NOT EXISTS payneteasy_payments (id int unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY, paynet_order_id bigint unsigned NOT NULL, merchant_order_id int NOT NULL, redirect_url varchar(1024) DEFAULT NULL, final_status varchar(16) DEFAULT NULL, payment_id int DEFAULT NULL, created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP, INDEX merchant_order_id (merchant_order_id))";
+            $sql = "CREATE TABLE IF NOT EXISTS payneteasy_payments (id int unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY, paynet_order_id bigint unsigned NOT NULL, merchant_order_id int NOT NULL, redirect_url varchar(1024) DEFAULT NULL, final_status varchar(16) DEFAULT NULL, payment_id int DEFAULT NULL, created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP, amount decimal(18,2) DEFAULT NULL, currency char(3) DEFAULT NULL, INDEX merchant_order_id (merchant_order_id))";
             $connection->query($sql);
+
+            // The other module tables (and the columns of a table left by an earlier version);
+            // the payment requests only check them
+            if (\Bitrix\Main\Loader::includeModule($this->MODULE_ID)) {
+                \Paynet\Pay\PaynetHandler::upgradeSchema();
+            }
 
             $APPLICATION->ThrowException(Loc::getMessage("PAYNET_SUCCESS_INSTALL"));
 

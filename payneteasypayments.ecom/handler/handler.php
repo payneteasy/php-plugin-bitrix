@@ -30,8 +30,36 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
 
     private bool $isRefund = true;
 
+    /**
+     * How long the status is asked again for the 3-D Secure page after a card sale (seconds)
+     */
+    const THREE_D_SECURE_WAIT = 10;
+
 
     public function initiatePay(Payment $payment, ?Request $request = null)
+    {
+        try {
+            // The module tables are brought up to date once, before any order work (no DDL later)
+            PaynetHandler::upgradeSchema();
+            return $this->showPaymentBlock($payment, $request);
+        } catch (\Throwable $e) {
+            // The customer gets the fixed text, the details go to the log
+            try {
+                $this->setPayneteasyLogger();
+                $this->logger->error("Order {$payment->getOrderId()}: the payment block was not shown: " . $e->getMessage());
+            } catch (\Throwable $logError) {
+                // Nothing else to do: the page is shown anyway
+            }
+            $this->setExtraParams([
+                'ERROR' => 'GLOBAL',
+                'WINDOW' => false,
+            ]);
+            return $this->showTemplate($payment, "template");
+        }
+    }
+
+
+    private function showPaymentBlock(Payment $payment, ?Request $request = null)
     {
         $shopOrderId = $request['merchant_order']??$payment->getOrderId()??'';
         $paynetOrderId = $request['orderid']??'';
@@ -123,20 +151,31 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
             try {
                 // The form of the previous attempt still waits for the card: use it,
                 // do not start another sale for the same order
-                $redirectUrl = PaynetHandler::getOpenPaymentForm($this->params, $orderId, $payment->getId(), $this->useLegacyAttempts($payment));
+                // (only for the amount and currency of the payment now: otherwise no new form is
+                // made while that one is open, see below)
+                $redirectUrl = PaynetHandler::getOpenPaymentForm(
+                    $this->params,
+                    $orderId,
+                    $payment->getId(),
+                    $this->useLegacyAttempts($payment),
+                    $payment->getSum(),
+                    $payment->getField('CURRENCY') ?: $this->order->getCurrency()
+                );
                 if ($redirectUrl === null && isset($orderId)) {
                     // An earlier form may be paid already, with the result not recorded
                     // yet, or its status may not be known now: then no new form is made
                     try {
-                        $prior = trim((string)($this->getOrderStatus($payment, $orderId)['status'] ?? ''));
+                        $priorAnswer = $this->getOrderStatus($payment, $orderId);
                     } catch (\Throwable $e) {
-                        $prior = PaynetHandler::STATUS_UNKNOWN;
+                        $priorAnswer = ['status' => PaynetHandler::STATUS_UNKNOWN];
                     }
-                    if (in_array($prior, ['approved', 'processing', PaynetHandler::STATUS_UNKNOWN], true)) {
+                    $prior = trim((string)($priorAnswer['status'] ?? ''));
+                    // A new form only when every earlier attempt is a declined sale, or there is none
+                    if (!self::mayStartNewSale($priorAnswer)) {
                         $this->logger->error("Order {$orderId}: an earlier payment attempt is {$prior}, no new payment form");
                         $this->setExtraParams([
-                            'ERROR' => 'PROCESSING',
-                            'NOTICE' => 'PROCESSING',
+                            'ERROR' => $prior === 'processing' ? 'PROCESSING' : 'UNKNOWN',
+                            'NOTICE' => $prior === 'processing' ? 'PROCESSING' : 'UNKNOWN',
                             'ORDER_ID' => $orderId,
                             'WINDOW' => $isResultPage,
                         ]);
@@ -158,24 +197,71 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
             }
         } elseif ($this->params['PAYNET_PAYMENT_METHOD'] == 'direct') {
             try {
-                // A card payment without an answer: the gateway is asked for it by the order number
-                // (getOrderStatus). A sale found there that is approved or in progress is not paid
-                // again; without a result the customer is told so, before the card is asked for again
-                if (PaynetHandler::hasUnknownAttempt($orderId, $payment->getId(), $this->useLegacyAttempts($payment))) {
+                // An earlier card payment of this payment that may be paid or is still open (a card
+                // payment without an answer is looked up by the order number in getOrderStatus):
+                // its status is asked for and recorded under the order lock, the same way as on the
+                // return of the customer. The card is asked for again only when every earlier
+                // attempt is declined.
+                $legacyAttempts = $this->useLegacyAttempts($payment);
+                if ($this->hasAmbiguousLegacyAttempts($payment)) {
+                    $this->setExtraParams([
+                        'ERROR' => 'UNKNOWN',
+                        'NOTICE' => 'UNKNOWN',
+                        'ORDER_ID' => $orderId,
+                        'WINDOW' => $isResultPage,
+                    ]);
+                    return $this->showTemplate($payment, "template");
+                }
+                if (PaynetHandler::hasUnknownAttempt($orderId, $payment->getId(), $legacyAttempts)
+                    || PaynetHandler::hasOpenAttempt($orderId, $payment->getId(), $legacyAttempts)) {
                     $prior = PaynetHandler::STATUS_UNKNOWN;
+                    $applied = '';
+                    $paidNow = false;
+                    $considered = -1;
                     if (PaynetHandler::lockOrder($orderId)) {
                         try {
-                            $prior = trim((string)($this->getOrderStatus($payment, $orderId)['status'] ?? ''));
+                            // The order may have been changed while waiting for the lock: read it again
+                            $lockedOrder = Order::load($orderId);
+                            $lockedPayment = $lockedOrder ? $lockedOrder->getPaymentCollection()->getItemById($payment->getId()) : null;
+                            if ($lockedPayment) {
+                                $priorStatus = $this->getOrderStatus($lockedPayment, $orderId);
+                                $prior = trim((string)($priorStatus['status'] ?? ''));
+                                $considered = (int)($priorStatus['module-attempts-considered'] ?? -1);
+                                $applied = $this->applyPaymentStatus($lockedOrder, $lockedPayment, $priorStatus, $orderId);
+                                // Paid only as saved: the order is read again from the database
+                                if ($applied === 'approved') {
+                                    $savedOrder = Order::load($orderId);
+                                    $savedPayment = $savedOrder ? $savedOrder->getPaymentCollection()->getItemById($payment->getId()) : null;
+                                    $paidNow = $savedPayment !== null && $savedPayment->isPaid();
+                                }
+                            }
                         } catch (\Throwable $e) {
+                            $this->logger->error("Order {$orderId}: the earlier payment attempt was not checked: " . $e->getMessage());
                             $prior = PaynetHandler::STATUS_UNKNOWN;
+                            $applied = '';
                         } finally {
                             PaynetHandler::unlockOrder($orderId);
                         }
                     }
-                    if (in_array($prior, ['approved', 'processing'], true)) {
+                    if ($paidNow) {
                         $this->setExtraParams([
-                            'ERROR' => 'PROCESSING',
-                            'NOTICE' => 'PROCESSING',
+                            'ERROR' => 'PAID',
+                            'ORDER_ID' => $orderId,
+                            'AMOUNT' => CurrencyFormat($payment->getSum(), $this->order->getCurrency()),
+                            'WINDOW' => $isResultPage,
+                        ]);
+                        return $this->showTemplate($payment, "template");
+                    }
+                    // Card form only after a recorded decline, or when no attempt is left to check (an
+                    // attempt whose status could not be read is "not known")
+                    $mayPayAgain = $applied === 'declined' || ($prior === '' && $applied === '' && $considered === 0);
+                    if (!$mayPayAgain) {
+                        // Still processing at the gateway; anything else (an approval that is not recorded
+                        // as paid, a refund, an unverified attempt) is "result not known"
+                        $inProgress = $prior === 'processing' && $applied === 'processing';
+                        $this->setExtraParams([
+                            'ERROR' => $inProgress ? 'PROCESSING' : 'UNKNOWN',
+                            'NOTICE' => $inProgress ? 'PROCESSING' : 'UNKNOWN',
                             'ORDER_ID' => $orderId,
                             'WINDOW' => $isResultPage,
                         ]);
@@ -253,44 +339,115 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
     {
         $this->setPayneteasyLogger();
 
-        $shopOrderId = self::getRequestOrderId($request);
+        // The customer returns through the module's return script, which marks the return
+        // (PAYNET_RETURN): an outdated copy of the script is replaced first
+        try {
+            PaynetHandler::ensureReturnScript();
+        } catch (\Throwable $e) {
+            $this->logger->error('The return script was not checked: ' . $e->getMessage());
+        }
 
-        if ($shopOrderId <= 0) {
+        // The module tables are brought up to date once, before an order is loaded or locked
+        // (no DDL later in the request); a failure shows up below as a temporary error
+        PaynetHandler::upgradeSchema();
+
+        // Gateway notifications of this version carry the flag in their address
+        $flag = $request->get('PAYNET_CALLBACK');
+        $flagged = is_scalar($flag) && (string)$flag === '1';
+
+        try {
+            $shopOrderId = self::getRequestOrderId($request);
+            $order = $shopOrderId > 0 ? Order::load($shopOrderId) : null;
+            $payment = $order ? self::findRequestPayment($order, $request) : null;
+            if ($payment !== null && empty($this->params)) {
+                $this->params = $this->getPaymentParams($payment);
+            }
+            $signed = $payment !== null && PaynetHandler::isSignedCallback($this->params, $shopOrderId, $request);
+        } catch (\Throwable $e) {
+            $this->logger->error('The result request was not read: ' . $e->getMessage());
+            // A gateway notification is sent again; the customer gets no error page
+            if ($flagged) {
+                self::answerCallback(503);
+            }
             return false;
         }
 
-        $order = Order::load($shopOrderId);
-        if (!$order) {
-            return false;
-        }
-        $payment = self::findRequestPayment($order, $request);
         if ($payment === null) {
+            // Not a payment of this module: a notification about it is not valid
+            if ($flagged) {
+                self::answerCallback(400);
+            }
             return false;
         }
 
-        if (empty($this->params)) {
-            $this->params = $this->getPaymentParams($payment);
+        // A request with the notification flag but without the gateway signature is not
+        // from the gateway (the customer return never carries the flag)
+        if ($flagged && !$signed) {
+            $this->logger->error("Order {$shopOrderId}: a notification without a valid signature, ignored");
+            self::answerCallback(400);
         }
-
-        // After the status check the customer sees the payment page with the result
-        // (a real page of the shop, it does not depend on the URL rewrite settings)
-        $successUrl = '/personal/order/payment/?ORDER_ID='.(int)$shopOrderId
-            .'&PAYMENT_ID='.urlencode((string)$payment->getField('ACCOUNT_NUMBER'))
-            .'&PAYNET_RESULT=1';
-        $failUrl = $successUrl;
-
-        $protocol = PaynetHandler::getSiteScheme();
-        $host = \Paynet\Pay\PaynetHandler::getSiteHost();
-        $successUrl = "{$protocol}://{$host}{$successUrl}";
-        $failUrl = "{$protocol}://{$host}{$failUrl}";
 
         // A notification signed by the gateway is answered with an HTTP code, not a page:
-        // the gateway stops sending it only after HTTP 200
-        // Orders paid before 1.1.17 get the notification without the flag: it is answered
-        // like a customer return, as before
-        $signed = PaynetHandler::isSignedCallback($this->params, $shopOrderId, $request);
-        $flag = $request->get('PAYNET_CALLBACK');
-        $signedCallback = $signed && is_scalar($flag) && (string)$flag === '1';
+        // the gateway stops sending it only after HTTP 200.
+        // Sales made before 1.1.17 get the notification without the flag. It is told from the
+        // customer return: the gateway sends it as a GET request without cookies, and the
+        // customer comes through the return script, which marks the return.
+        $returnMark = $request->get('PAYNET_RETURN');
+        $markedReturn = is_scalar($returnMark) && (string)$returnMark === '1';
+        $legacyCallback = $signed && !$flagged && !$markedReturn
+            && strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? '')) === 'GET'
+            && empty($_COOKIE);
+        $isCallback = $signed && ($flagged || $legacyCallback);
+
+        // A notification is applied to the Bitrix payment its attempt belongs to (the payment id
+        // stored with the attempt). An attempt stored without a payment id (earlier versions) is
+        // used only when the order has a single PaynetEasy payment.
+        if ($isCallback) {
+            try {
+                $value = $request->get('orderid');
+                $notifiedId = is_scalar($value) ? trim((string)$value) : '';
+                $attempt = PaynetHandler::getAttemptPayment($shopOrderId, $notifiedId);
+                if ($attempt['found']) {
+                    $owner = $attempt['payment_id'] !== null
+                        ? $order->getPaymentCollection()->getItemById($attempt['payment_id'])
+                        : (self::countPaynetPayments($order) === 1 ? $payment : null);
+                    if ($owner === null || !self::isPaynetPayment($owner)
+                        || (int)$owner->getField('PAY_SYSTEM_ID') !== (int)$payment->getField('PAY_SYSTEM_ID')) {
+                        // Which payment it belongs to is not certain here: left to the merchant
+                        $this->logger->error("Order {$shopOrderId}: the notified payment {$notifiedId} can not be bound to one payment of the order, order not changed");
+                        $noted = PaynetHandler::notifyMerchantOnce($shopOrderId, null, 'unbound|' . $notifiedId,
+                            'PaynetEasy: the gateway sent a notification about the payment ' . preg_replace('/\D/', '', $notifiedId)
+                            . ', which can not be bound to one payment of this order. The order was not changed: check the payment in the PaynetEasy back office.',
+                            'PAYNET_NOTIFICATION_NOT_BOUND');
+                        self::answerCallback($noted ? 200 : 503);
+                    }
+                    $payment = $owner;
+                }
+            } catch (\Throwable $e) {
+                $this->logger->error("Order {$shopOrderId}: the payment of the notification was not found: " . $e->getMessage());
+                self::answerCallback(503);
+            }
+        }
+
+        try {
+            // After the status check the customer sees the payment page with the result
+            // (a real page of the shop, it does not depend on the URL rewrite settings)
+            $successUrl = '/personal/order/payment/?ORDER_ID='.(int)$shopOrderId
+                .'&PAYMENT_ID='.urlencode((string)$payment->getField('ACCOUNT_NUMBER'))
+                .'&PAYNET_RESULT=1';
+            $failUrl = $successUrl;
+
+            $protocol = PaynetHandler::getSiteScheme();
+            $host = \Paynet\Pay\PaynetHandler::getSiteHost();
+            $successUrl = "{$protocol}://{$host}{$successUrl}";
+            $failUrl = "{$protocol}://{$host}{$failUrl}";
+        } catch (\Throwable $e) {
+            $this->logger->error("Order {$shopOrderId}: the result page address was not made: " . $e->getMessage());
+            if ($isCallback) {
+                self::answerCallback(503);
+            }
+            return false;
+        }
 
         // Anyone can open this address: a request that is not a signed gateway
         // notification asks the gateway only within a limit per client address
@@ -308,10 +465,16 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
 
         // The customer return and the gateway callback come at the same time:
         // one request at a time checks and changes an order.
-        if (!PaynetHandler::lockOrder($shopOrderId)) {
+        try {
+            $locked = PaynetHandler::lockOrder($shopOrderId);
+        } catch (\Throwable $e) {
+            $this->logger->error("Order {$shopOrderId}: the order lock failed: " . $e->getMessage());
+            $locked = false;
+        }
+        if (!$locked) {
             $this->logger->error("Order {$shopOrderId}: another request is processing the order, order not changed");
             // Not processed: the gateway sends the notification again
-            if ($signedCallback) {
+            if ($isCallback) {
                 self::answerCallback(503);
             }
             LocalRedirect($failUrl, true);
@@ -320,6 +483,7 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
 
         $status = '';
         $html = '';
+        $callbackCode = 503;
         // The 3-D Secure page is only for the request that carried the card of the customer
         $cardSent = false;
         $cardResultUnknown = false;
@@ -329,7 +493,7 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
             $order = Order::load($shopOrderId);
             $payment = $order ? $order->getPaymentCollection()->getItemById($paymentId) : null;
             if (!$payment) {
-                if ($signedCallback) {
+                if ($isCallback) {
                     PaynetHandler::unlockOrder($shopOrderId);
                     self::answerCallback(503);
                 }
@@ -340,8 +504,9 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
 
             // A signed gateway notification may bring the gateway id of a direct sale
             // whose answer was lost; it is taken only after the gateway confirms it
+            $adopted = 'none';
             if ($isDirect) {
-                PaynetHandler::adoptCallbackAttempt($this->params, $shopOrderId, $paymentId, $request);
+                $adopted = PaynetHandler::adoptCallbackAttempt($this->params, $shopOrderId, $paymentId, $request);
             }
 
             if ($isDirect) {
@@ -353,9 +518,17 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
                     $hasCard = false;
                 }
                 // A repeated submit of the card form must not send another sale
+                // A new sale only when every earlier attempt is a confirmed decline, or there is none
                 if ($hasCard) {
-                    $priorStatus = $payment->isPaid() ? 'approved' : trim((string)($this->getOrderStatus($payment, $shopOrderId)['status'] ?? ''));
-                    if (in_array($priorStatus, ['approved', 'processing', PaynetHandler::STATUS_UNKNOWN], true)) {
+                    if ($payment->isPaid()) {
+                        $priorStatus = 'approved';
+                    } elseif ($this->hasAmbiguousLegacyAttempts($payment)) {
+                        $priorStatus = PaynetHandler::STATUS_UNKNOWN;
+                    } else {
+                        $priorAnswer = $this->getOrderStatus($payment, $shopOrderId);
+                        $priorStatus = self::mayStartNewSale($priorAnswer) ? '' : (trim((string)($priorAnswer['status'] ?? '')) ?: PaynetHandler::STATUS_UNKNOWN);
+                    }
+                    if ($priorStatus !== '') {
                         $this->logger->error("Order {$shopOrderId}: a payment attempt is already {$priorStatus}, the card form is not sent again");
                         $hasCard = false;
                     }
@@ -379,6 +552,41 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
 
             $paynetStatusOrder = $this->getOrderStatus($payment, $shopOrderId);
 
+            // Right after the sale the gateway may not have the 3-D Secure page yet: the status
+            // is asked again for a few seconds, until the page or a final status comes
+            $saleId = $cardSent ? trim((string)($paynetPaymentResponse['paynet-order-id'] ?? '')) : '';
+            // Only the sale of this request is asked, and each request is limited to the time left
+            if ($saleId !== '' && trim((string)($paynetStatusOrder['status'] ?? '')) === 'processing'
+                && empty($paynetStatusOrder['html'])
+                && trim((string)($paynetStatusOrder['paynet-order-id'] ?? '')) === $saleId) {
+                $deadline = microtime(true) + self::THREE_D_SECURE_WAIT;
+                $saleFinal = false;
+                while (true) {
+                    $left = $deadline - microtime(true);
+                    if ($left < 2) {
+                        break;
+                    }
+                    usleep(1000000);
+                    $answer = PaynetHandler::getAttemptStatus($this->params, $shopOrderId, $saleId, max(1, (int)floor($left - 1)));
+                    if ($answer === null) {
+                        // Not read: the payment stays "being processed"
+                        break;
+                    }
+                    if (trim((string)$answer['status']) !== 'processing') {
+                        $saleFinal = true;
+                        break;
+                    }
+                    if (!empty($answer['html'])) {
+                        $paynetStatusOrder['html'] = $answer['html'];
+                        break;
+                    }
+                }
+                if ($saleFinal) {
+                    // The sale got a final status meanwhile: the payment status is read again
+                    $paynetStatusOrder = $this->getOrderStatus($payment, $shopOrderId);
+                }
+            }
+
             $this->logger->debug(
                 __FUNCTION__ . ' > direct: ', [
                 'arguments' => [
@@ -388,15 +596,21 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
 
             $status = $this->applyPaymentStatus($order, $payment, $paynetStatusOrder, $shopOrderId);
 
-            // The gateway asks for 3-D Secure: show its page, it returns the customer here
-            if ($cardSent && $status === 'processing' && !empty($paynetStatusOrder['html'])) {
+            // The gateway asks for 3-D Secure for the sale of this request: show its page,
+            // it returns the customer here
+            if ($saleId !== '' && $status === 'processing' && !empty($paynetStatusOrder['html'])
+                && trim((string)($paynetStatusOrder['paynet-order-id'] ?? '')) === $saleId) {
                 $html = $paynetStatusOrder['html'];
+            }
+
+            if ($isCallback) {
+                $callbackCode = $this->getCallbackAnswer($request, $order, $payment, $shopOrderId, $status, $paynetStatusOrder, $adopted);
             }
         } catch (\Throwable $e) {
             // The customer sees the result page, not an error page; the details are in the log
             $this->logger->error("Order {$shopOrderId}: the request was not completed: " . $e->getMessage());
             // A signed gateway notification gets an error answer: the gateway repeats it
-            if ($signedCallback) {
+            if ($isCallback) {
                 PaynetHandler::unlockOrder($shopOrderId);
                 self::answerCallback(503);
             }
@@ -410,10 +624,8 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
             PaynetHandler::unlockOrder($shopOrderId);
         }
 
-        // The notification is done when the gateway status is applied; otherwise (no final
-        // status yet, the payment was not saved) the gateway sends it again
-        if ($signedCallback) {
-            self::answerCallback(in_array($status, ['approved', 'declined', 'refunded', 'ignored'], true) ? 200 : 503);
+        if ($isCallback) {
+            self::answerCallback($callbackCode);
         }
 
         if ($html !== '') {
@@ -430,6 +642,70 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
         LocalRedirect(in_array($status, ['approved', 'processing'], true) ? $successUrl : $failUrl, true);
 
         return false;
+    }
+
+
+    /**
+     * HTTP answer to a signed gateway notification (agreed 15.12 and 22.12):
+     * 200 when it is processed or left for the merchant with a note; 503 only when the status
+     * of the notified attempt itself is not read or not final, or a final status was not
+     * saved; 400 when the notified payment is not an attempt of the order. Other attempts of
+     * the order that are open or can not be checked do not make the gateway repeat it.
+     */
+    private function getCallbackAnswer(Request $request, $order, $payment, $shopOrderId, string $applied, array $statusOrder, string $adopted = 'none'): int
+    {
+        $value = $request->get('orderid');
+        $notified = is_scalar($value) ? trim((string)$value) : '';
+        if (!PaynetHandler::isOrderAttempt($shopOrderId, $notified)) {
+            // A lost sale that could not be checked now: the notification is repeated. 400 only
+            // when there is nothing to adopt or the gateway says it is not a sale of this order.
+            if ($adopted === 'unknown') {
+                $this->logger->error("Order {$shopOrderId}: the notified payment could not be checked yet");
+                return 503;
+            }
+            $this->logger->error("Order {$shopOrderId}: the notified payment is not an attempt of the order");
+            return 400;
+        }
+
+        // The own verified status of the notified attempt
+        $statuses = isset($statusOrder['module-attempt-statuses']) && is_array($statusOrder['module-attempt-statuses'])
+            ? $statusOrder['module-attempt-statuses'] : [];
+        $final = ['approved', 'declined', 'filtered', 'error', 'refunded'];
+        if (!isset($statuses[$notified])) {
+            // Not checked for the payment (another attempt decided it first, or its answer could
+            // not be verified then): its own status is asked for directly and decides only the
+            // answer. It is not applied over the payment state already saved (a late decline of
+            // an old attempt must not change the state set by a newer one).
+            $answer = PaynetHandler::getAttemptStatus($this->params, $shopOrderId, $notified);
+            $ownStatus = $answer !== null ? trim((string)$answer['status']) : '';
+            if (!in_array($ownStatus, $final, true)) {
+                return 503;
+            }
+            $ownType = strtolower(trim((string)($answer['transaction-type'] ?? '')));
+            if ($ownStatus === 'approved' && in_array($ownType, ['', 'sale'], true) && !$payment->isPaid()) {
+                // An approved sale the payment state does not show: left to the merchant
+                return $this->noteMerchant($shopOrderId, $payment, $answer,
+                    'PaynetEasy: the payment ' . $this->gatewayId($answer) . ' is approved, but the order payment is not marked paid by it.'
+                    . ' The order was not changed: check the payments in the PaynetEasy back office.',
+                    'PAYNET_APPROVAL_NOT_RECORDED') ? 200 : 503;
+            }
+
+            return 200;
+        }
+        $own = (string)$statuses[$notified];
+        if (!in_array($own, $final, true)) {
+            // Not final yet
+            return 503;
+        }
+
+        // A final status chosen for the payment that was not recorded (the order or a required
+        // note was not saved) is repeated. Otherwise it is done, or the payment waits for
+        // another attempt that this notification is not about.
+        if ($applied === '' && in_array(trim((string)($statusOrder['status'] ?? '')), $final, true)) {
+            return 503;
+        }
+
+        return 200;
     }
 
 
@@ -465,6 +741,35 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
     }
 
 
+    /**
+     * TRUE when a new sale may start after the status of the earlier attempts: every attempt
+     * is a declined sale (declined, filtered or error of a sale), or there is no attempt.
+     */
+    private static function mayStartNewSale(array $answer): bool
+    {
+        $status = trim((string)($answer['status'] ?? ''));
+        if ($status === '') {
+            return (int)($answer['module-attempts-considered'] ?? -1) === 0;
+        }
+
+        return in_array($status, PaynetHandler::FINAL_DECLINED, true)
+            && in_array(strtolower(trim((string)($answer['transaction-type'] ?? ''))), ['', 'sale'], true);
+    }
+
+
+    private static function countPaynetPayments($order): int
+    {
+        $count = 0;
+        foreach ($order->getPaymentCollection() as $item) {
+            if (self::isPaynetPayment($item)) {
+                $count++;
+            }
+        }
+
+        return $count;
+    }
+
+
     private static function isPaynetPayment($payment): bool
     {
         return $payment->getPaySystem() && $payment->getPaySystem()->getField('ACTION_FILE') === 'payneteasypayments';
@@ -481,6 +786,29 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
     private function applyPaymentStatus($order, $payment, $paynetStatusOrder, $shopOrderId): string
     {
         $status = isset($paynetStatusOrder['status']) ? trim((string)$paynetStatusOrder['status']) : '';
+        $type = strtolower(trim((string)($paynetStatusOrder['transaction-type'] ?? '')));
+
+        // An approved refund, chargeback, cancel or void is never a payment. A refund whose
+        // refunded total (total-reversal-amount) covers the paid amount is a completed refund
+        // (e.g. one whose result was not known when it was sent); anything else is left to
+        // the merchant with a note.
+        if ($status === 'approved' && !in_array($type, ['', 'sale'], true)) {
+            // The order is already refunded by the module (VR): nothing to reconcile, no note
+            if ($type === 'reversal' && $order->getField('STATUS_ID') === 'VR') {
+                return 'refunded';
+            }
+            if ($type === 'reversal' && $this->isRefundedInFull($payment, $paynetStatusOrder)) {
+                $status = 'refunded';
+            } else {
+                $this->logger->error("Order {$shopOrderId}: an approved {$type} that is not a verified full refund, order not changed");
+                // A note that was not saved: not recorded, a notification is repeated
+                return $this->noteMerchant($shopOrderId, $payment, $paynetStatusOrder,
+                    'PaynetEasy: the gateway reports an approved ' . $type . ' of the payment ' . $this->gatewayId($paynetStatusOrder)
+                    . ' (refunded total: ' . $this->noteValue($paynetStatusOrder['total-reversal-amount'] ?? '') . ').'
+                    . ' The order was not changed: check the payment in the PaynetEasy back office.',
+                    'PAYNET_REFUND_NOT_RECONCILED') ? 'ignored' : '';
+            }
+        }
 
         if ($status === 'approved' && $this->isPaidInFull($payment, $paynetStatusOrder)) {
             // A declined attempt (VC) does not block a later approved payment;
@@ -497,6 +825,13 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
         // the module does not apply (asking again does not change it)
         if ($status === 'approved') {
             $this->logger->error("Order {$shopOrderId}: the approved answer does not match the payment, order not changed");
+            if (!$payment->isPaid() && !$this->noteMerchant($shopOrderId, $payment, $paynetStatusOrder,
+                    'PaynetEasy: the payment ' . $this->gatewayId($paynetStatusOrder) . ' is approved for '
+                    . $this->noteValue($paynetStatusOrder['amount'] ?? '') . ' ' . $this->noteValue($paynetStatusOrder['currency'] ?? '')
+                    . ', which does not match this payment. The order was not changed: check the payment in the PaynetEasy back office.',
+                    'PAYNET_AMOUNT_MISMATCH')) {
+                return '';
+            }
             return 'ignored';
         }
 
@@ -515,14 +850,46 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
         }
 
         if ($status === 'refunded') {
-            if ($order->getField('STATUS_ID') !== 'VR'
-                && !$this->setTransaction($payment, 'N', 'VR', 'Y')) {
+            if ($order->getField('STATUS_ID') === 'VR') {
+                return 'refunded';
+            }
+            // Several attempts of the order: a refund is not reconciled automatically
+            if ((int)($paynetStatusOrder['module-attempt-count'] ?? 1) > 1) {
+                $this->logger->error("Order {$shopOrderId}: a refund of one of several payment attempts, order not changed");
+                return $this->noteMerchant($shopOrderId, $payment, $paynetStatusOrder,
+                    'PaynetEasy: the payment ' . $this->gatewayId($paynetStatusOrder) . ' is refunded, and the order has several payment attempts.'
+                    . ' The order was not changed: check the payments in the PaynetEasy back office.',
+                    'PAYNET_REFUND_NOT_RECONCILED') ? 'ignored' : '';
+            }
+            // The order is cancelled only when this payment is its only payment: another payment
+            // of the order (of any payment system) is left to the merchant
+            $payments = 0;
+            foreach ($order->getPaymentCollection() as $item) {
+                $payments++;
+            }
+            if ($payments !== 1) {
+                $this->logger->error("Order {$shopOrderId}: a full refund of a payment of an order with other payments, order not changed");
+                return $this->noteMerchant($shopOrderId, $payment, $paynetStatusOrder,
+                    'PaynetEasy: the payment ' . $this->gatewayId($paynetStatusOrder) . ' is refunded in full, and the order has other payments.'
+                    . ' The order was not cancelled: check the order and the PaynetEasy back office.',
+                    'PAYNET_REFUND_NOT_RECONCILED') ? 'ignored' : '';
+            }
+            if (!$this->setTransaction($payment, 'N', 'VR', 'Y')) {
                 return '';
             }
             return 'refunded';
         }
 
         if (in_array($status, ['declined', 'error', 'filtered'], true)) {
+            // Only a declined sale is a failed payment: a declined refund, chargeback, cancel and
+            // so on is left to the merchant (no VC, no new sale)
+            if (!in_array($type, ['', 'sale'], true)) {
+                $this->logger->error("Order {$shopOrderId}: a {$status} {$type}, order not changed");
+                return $this->noteMerchant($shopOrderId, $payment, $paynetStatusOrder,
+                    'PaynetEasy: the gateway reports a ' . $this->noteValue($status) . ' ' . $type . ' of the payment ' . $this->gatewayId($paynetStatusOrder)
+                    . '. The order was not changed: check the payment in the PaynetEasy back office.',
+                    'PAYNET_OPERATION_NOT_RECONCILED') ? 'ignored' : '';
+            }
             if ($mayChange && $order->getField('STATUS_ID') !== 'VC') {
                 // Declined attempt: the order stays open for another payment
                 if (!$this->setTransaction($payment, 'N', 'VC')) {
@@ -600,6 +967,8 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
                 $paynetStatusOrder = $this->getOrderStatus($payment, $shopOrderId);
                 $this->applyPaymentStatus($order, $payment, $paynetStatusOrder, $shopOrderId);
             }
+        } catch (\Throwable $e) {
+            $this->logger->error("Order {$shopOrderId}: the request was not completed: " . $e->getMessage());
         } finally {
             PaynetHandler::unlockOrder($shopOrderId);
         }
@@ -622,10 +991,33 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
         }
 
         $sum = (float)$refundableSum > 0 ? $refundableSum : $payment->getSum();
-        $refund = PaynetHandler::setPaymentRefund($this->params, $payment->getOrderId(), $sum, $payment->getField('CURRENCY'), $payment->getId());
+        try {
+            $refund = PaynetHandler::setPaymentRefund($this->params, $payment->getOrderId(), $sum, $payment->getField('CURRENCY'), $payment->getId(),
+                $payment->getSum(), $payment->getField('CURRENCY') ?: $payment->getCollection()->getOrder()->getCurrency());
+        } catch (\Throwable $e) {
+            // The refund request did not leave (a request that left without an answer is
+            // reported as 'unknown' below), e.g. no connection, or the module tables are not
+            // updated yet: no tables are changed here, since the refund may run inside the order save
+            $this->logger->error("Order {$payment->getOrderId()}: the refund was not sent: " . $e->getMessage());
+            $result->addError(new Error('PaynetEasy: the refund was not sent. Open the PaynetEasy module settings page once, then try again, or check the payment in the PaynetEasy back office.'));
+            return $result;
+        }
 
         if (isset($refund['error-code'])) {
             $result->addError(new Error((string)$refund['error-message']));
+            return $result;
+        }
+
+        // The refund request left, but its answer was lost: the refund may have been made. The
+        // payment stays paid, and the module sends no other refund of it until the gateway shows
+        // the result (the attempt is marked refund pending)
+        if (($refund['refund-state'] ?? '') === 'unknown') {
+            $text = 'PaynetEasy: the refund request was sent, but its result is not known.'
+                . ' Do not send it again: check the refund in the PaynetEasy back office.';
+            $this->logger->error("Order {$payment->getOrderId()}: refund sent, result unknown");
+            PaynetHandler::notifyMerchantOnce($payment->getOrderId(), $payment->getId(),
+                'refund-unknown|' . $this->noteValue($refund['paynet-order-id'] ?? '') . '|' . time(), $text, 'PAYNET_REFUND_RESULT_UNKNOWN');
+            $result->addError(new Error($text));
             return $result;
         }
 
@@ -671,17 +1063,30 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
 
 
     /**
-     * Payment attempts stored by earlier versions have no payment id. They are
-     * not used for this payment when another PaynetEasy payment of the order
-     * is paid: the stored attempt may be the one that paid it.
+     * Payment attempts stored by earlier versions have no payment id. They are used for a
+     * payment only when it is the order's single PaynetEasy payment: otherwise it is not
+     * certain which payment such an attempt belongs to (see hasAmbiguousLegacyAttempts).
      */
     private function useLegacyAttempts($payment): bool
     {
-        foreach ($payment->getCollection() as $item) {
-            if ($item->getId() != $payment->getId() && $item->isPaid() && self::isPaynetPayment($item)) {
-                return false;
-            }
+        return self::countPaynetPayments($payment->getCollection()->getOrder()) === 1;
+    }
+
+    /**
+     * TRUE when the order has several PaynetEasy payments and an attempt stored without a
+     * payment id that may be paid or open: its owner is not certain, so the payment neither
+     * takes it nor starts a new sale ("result not known"; the merchant gets a note).
+     */
+    private function hasAmbiguousLegacyAttempts($payment): bool
+    {
+        $order = $payment->getCollection()->getOrder();
+        if (self::countPaynetPayments($order) === 1 || !PaynetHandler::hasLegacyOpenAttempts($order->getId())) {
+            return false;
         }
+        PaynetHandler::notifyMerchantOnce($order->getId(), $payment->getId(), 'legacy-ambiguous|' . (int)$payment->getId(),
+            'PaynetEasy: this order has several PaynetEasy payments and a card payment attempt stored by an earlier module version'
+            . ' without the payment it belongs to. Card payment of this payment is blocked: check the payments in the PaynetEasy back office.',
+            'PAYNET_ATTEMPT_NOT_BOUND');
 
         return true;
     }
@@ -758,9 +1163,9 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
     {
         $amount = trim((string)($status['amount'] ?? ''));
         $currency = strtoupper(trim((string)($status['currency'] ?? '')));
-        // An approved reversal is not a payment
-        if (in_array(strtolower(trim((string)($status['transaction-type'] ?? ''))), ['reversal', 'chargeback'], true)) {
-            $this->logger->error("Order {$payment->getOrderId()}: the approved transaction is a reversal, not marked paid");
+        // Only an approved sale is a payment (not a refund, chargeback, cancel or void)
+        if (!in_array(strtolower(trim((string)($status['transaction-type'] ?? ''))), ['', 'sale'], true)) {
+            $this->logger->error("Order {$payment->getOrderId()}: the approved transaction is not a sale, not marked paid");
             return false;
         }
         $paid = is_numeric($amount)
@@ -770,6 +1175,60 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
             $this->logger->error("Order {$payment->getOrderId()}: approved {$amount} {$currency} does not match the payment {$payment->getSum()}, not marked paid");
         }
         return $paid;
+    }
+
+
+    /**
+     * TRUE if the refunded total of the gateway covers the sale (its amount and currency:
+     * stored with the attempt, otherwise the gateway's initial-amount, see
+     * PaynetHandler::getSaleAmount), and that sale is the amount and currency of this
+     * payment. No amount known, or another one: FALSE (the merchant gets a note instead).
+     */
+    private function isRefundedInFull($payment, array $status): bool
+    {
+        $totalValue = is_scalar($status['total-reversal-amount'] ?? null) ? trim((string)$status['total-reversal-amount']) : '';
+        if (!preg_match('/^[0-9]+(\.[0-9]+)?$/', $totalValue)) {
+            return false;
+        }
+        $sale = PaynetHandler::getSaleAmount($status);
+        if ($sale === null) {
+            return false;
+        }
+        $paymentCurrency = strtoupper((string)($payment->getField('CURRENCY') ?: $payment->getCollection()->getOrder()->getCurrency()));
+
+        return $sale['currency'] === $paymentCurrency
+            && $sale['cents'] === (int)round((float)$payment->getSum() * 100)
+            && (int)round((float)$totalValue * 100) >= $sale['cents'];
+    }
+
+    /**
+     * One private note for the merchant per payment id, operation and status.
+     */
+    private function noteMerchant($shopOrderId, $payment, array $status, string $text, string $code): bool
+    {
+        $key = 'status|' . $this->gatewayId($status)
+            . '|' . strtolower(trim((string)($status['transaction-type'] ?? '')))
+            . '|' . trim((string)($status['status'] ?? ''));
+
+        return PaynetHandler::notifyMerchantOnce($shopOrderId, $payment->getId(), $key, $text, $code);
+    }
+
+    /**
+     * The gateway id of a status answer, for a note (digits only).
+     */
+    private function gatewayId(array $status): string
+    {
+        return $this->noteValue($status['paynet-order-id'] ?? '');
+    }
+
+    /**
+     * A short gateway value for a note: letters, digits and a few signs only.
+     */
+    private function noteValue($value): string
+    {
+        $value = is_scalar($value) ? preg_replace('/[^A-Za-z0-9 ._-]/', '', substr(trim((string)$value), 0, 32)) : '';
+
+        return $value !== '' ? $value : '?';
     }
 
 
@@ -816,7 +1275,8 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
 
     /**
      * Answers a gateway notification with an HTTP code and ends the request.
-     * 200: processed; 503: not processed, the gateway sends it again.
+     * 200: processed; 503: not processed, the gateway sends it again;
+     * 400: not a valid notification of the order.
      *
      * @return never
      */
@@ -825,10 +1285,10 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
         http_response_code($code);
         header('Content-Type: text/plain; charset=utf-8');
         header('Cache-Control: no-store');
-        if ($code !== 200) {
+        if ($code === 503) {
             header('Retry-After: 60');
         }
-        echo $code === 200 ? 'OK' : 'RETRY';
+        echo $code === 200 ? 'OK' : ($code === 503 ? 'RETRY' : 'BAD REQUEST');
         die();
     }
 

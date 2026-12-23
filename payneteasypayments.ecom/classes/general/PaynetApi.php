@@ -12,6 +12,7 @@ class PaynetApi
     protected $endpoint = '';
     protected $integration_method = ''; // direct & form
     protected $type = ''; // live & sandbox
+    protected int $timeout = 60; // seconds for the whole request
 
     public function __construct($login, $password, $endpoint, $integration_method, $type) {
         $this->login = $login;
@@ -19,6 +20,16 @@ class PaynetApi
         $this->endpoint = $endpoint;
         $this->integration_method = $integration_method;
         $this->type = $type;
+    }
+
+    /**
+     * Limits the time of the following requests (seconds, at least 1, at most 60).
+     */
+    public function setTimeout($seconds)
+    {
+        $this->timeout = max(1, min(60, (int)$seconds));
+
+        return $this;
     }
 
     public function saleDirect($data, $integration_method, $type, $action_url, $endpoint)
@@ -57,13 +68,13 @@ class PaynetApi
 
         curl_setopt_array($curl, array
         (
-            CURLOPT_HEADER         => 0,
+            CURLOPT_HEADER         => false,
             CURLOPT_USERAGENT      => 'Payneteasy-Client/1.0',
-            CURLOPT_POST           => 1,
-            CURLOPT_RETURNTRANSFER => 1,
+            CURLOPT_POST           => true,
+            CURLOPT_RETURNTRANSFER => true,
             // A request without an answer must not hang until the PHP time limit
-            CURLOPT_CONNECTTIMEOUT => 10,
-            CURLOPT_TIMEOUT        => 60,
+            CURLOPT_CONNECTTIMEOUT => min(10, $this->timeout),
+            CURLOPT_TIMEOUT        => $this->timeout,
         ));
 
         // Only https, also after a redirect
@@ -79,9 +90,13 @@ class PaynetApi
 
         $response = curl_exec($curl);
 
-        // Did the request leave? Then the gateway may have processed it even without an answer:
-        // the connection was set up, or request bytes were sent.
-        $sent = curl_getinfo($curl, CURLINFO_APPCONNECT_TIME) > 0 || curl_getinfo($curl, CURLINFO_REQUEST_SIZE) > 0;
+        // Did the request leave? Then the gateway may have processed it even without an answer.
+        // Over https the request goes out only after the TLS handshake: bytes of a proxy CONNECT
+        // or of a failed handshake are counted in the request size but carry no request.
+        $isHttps = strtolower((string)parse_url((string)$action_url, PHP_URL_SCHEME)) === 'https';
+        $sent = $isHttps
+            ? curl_getinfo($curl, CURLINFO_APPCONNECT_TIME) > 0
+            : curl_getinfo($curl, CURLINFO_REQUEST_SIZE) > 0;
 
         if(curl_errno($curl))
         {
@@ -96,7 +111,10 @@ class PaynetApi
             $sent = !($error_code >= 400 && $error_code < 500);
         }
 
-        curl_close($curl);
+        // curl_close() does nothing since PHP 8.0 and is deprecated in PHP 8.5
+        if (PHP_VERSION_ID < 80000) {
+            curl_close($curl);
+        }
 
         if (!empty($error_message))
         {

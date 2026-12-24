@@ -18,9 +18,12 @@ class PaynetHandler
      */
     const STATUS_UNKNOWN = 'unknown';
 
-    // Requests that may ask the gateway, per client address and window (seconds)
-    const REQUEST_LIMIT = 60;
-    const REQUEST_WINDOW = 600;
+    /**
+     * Window of one key (an order for customer requests, a signed notification), milliseconds:
+     * the gateway is asked about an order for its customer at most once in it, and the same
+     * notification is processed at most once in it
+     */
+    const STATUS_WINDOW_MS = 3000;
 
     /**
      * How long a "result unknown" marker blocks a new payment (minutes)
@@ -187,10 +190,11 @@ class PaynetHandler
         $paymentQuery = $paymentId > 0 ? '&PAYNET_PAYMENT='.$paymentId : '';
         $callbackUrl = '/bitrix/tools/sale_ps_result.php?ORDER_ID='.(int)$orderId.$paymentQuery;
         // The return address carries the return mark itself: a customer return is told from a
-        // notification also when the return script is missing or outdated
+        // notification also when the return script is missing or outdated. The return token of
+        // the order tells its customer on the result pages (see isReturnTokenValid).
         $returnUrl = (self::ensureReturnScript()
             ? '/bitrix/tools/payneteasy_return.php?ORDER_ID='.(int)$orderId.$paymentQuery
-            : $callbackUrl).'&PAYNET_RETURN=1';
+            : $callbackUrl).'&PAYNET_RETURN=1&rt='.self::returnToken($orderId, (string)($params['PAYNET_CONTROL_KEY'] ?? ''));
         // The gateway signs the customer return like its notification: only this flag tells
         // the notification apart (added after the return address is taken, so the customer
         // return never carries it)
@@ -1489,7 +1493,7 @@ class PaynetHandler
      * Version of the module tables. upgradeSchema() brings them to it once and records it
      * in the module option 'schema_version'.
      */
-    const SCHEMA_VERSION = '1.1.19-2';
+    const SCHEMA_VERSION = '1.1.20-1';
 
     const MODULE_ID = 'payneteasypayments.ecom';
 
@@ -1533,8 +1537,10 @@ class PaynetHandler
                 .' `code` varchar(64) NOT NULL DEFAULT \'\', `message` text, `state` tinyint NOT NULL DEFAULT 0,'
                 .' `claimed_at` int unsigned NOT NULL DEFAULT 0, `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,'
                 .' INDEX `order_state` (`order_id`, `state`))');
-            $connection->query('CREATE TABLE IF NOT EXISTS `payneteasy_request_limit` ('
-                .'`address` char(64) NOT NULL PRIMARY KEY, `window_start` int unsigned NOT NULL, `hits` int unsigned NOT NULL)');
+            // The window of the status requests (see claimWindow). The address counter table of
+            // earlier versions (payneteasy_request_limit) is not used any more and is left as it is
+            $connection->query('CREATE TABLE IF NOT EXISTS `payneteasy_status_window` ('
+                .'`wkey` char(40) NOT NULL PRIMARY KEY, `asked` bigint unsigned NOT NULL, INDEX `asked` (`asked`))');
             \Bitrix\Main\Config\Option::set(self::MODULE_ID, 'schema_version', self::SCHEMA_VERSION);
         } catch (\Throwable $e) {
             self::$logger = PaynetEasyLogger::getInstance();
@@ -1792,29 +1798,114 @@ class PaynetHandler
     }
 
     /**
-     * Counts a request that may ask the gateway, per client address: FALSE when
-     * the address has made REQUEST_LIMIT such requests in REQUEST_WINDOW seconds.
-     * There is no limit per order: an outsider must not block the order's customer.
+     * Return token of the order: the first 32 hex digits of HMAC-SHA256("return:" + order number)
+     * with the control key. It is put into every customer address the module makes; nothing is
+     * stored, and a new control key makes the old tokens invalid.
      */
-    public static function mayAskGateway()
+    public static function returnToken($orderId, $key)
     {
-        // The table is created by upgradeSchema()
-        self::ensurePaymentsTable();
-        $connection = \Bitrix\Main\Application::getConnection();
+        return substr(hash_hmac('sha256', 'return:'.(int)$orderId, (string)$key), 0, 32);
+    }
 
-        $address = hash('sha256', (string)($_SERVER['REMOTE_ADDR'] ?? ''));
-        $now = time();
-        // A new window starts when the previous one is over; otherwise the request is counted
-        $connection->query('INSERT INTO `payneteasy_request_limit` (`address`, `window_start`, `hits`) VALUES (\''.$address.'\', '.$now.', 1)'
-            .' ON DUPLICATE KEY UPDATE `hits` = IF(`window_start` < '.($now - self::REQUEST_WINDOW).', 1, `hits` + 1),'
-            .' `window_start` = IF(`window_start` < '.($now - self::REQUEST_WINDOW).', '.$now.', `window_start`)');
-        // Old windows of other addresses are removed now and then
-        if (mt_rand(1, 100) === 1) {
-            $connection->query('DELETE FROM `payneteasy_request_limit` WHERE `window_start` < '.($now - self::REQUEST_WINDOW));
+    /**
+     * TRUE when the token is the return token of the order for the key.
+     */
+    public static function isReturnTokenValid($orderId, $token, $key)
+    {
+        $token = is_scalar($token) ? (string)$token : '';
+
+        return (string)$key !== '' && (int)$orderId > 0 && preg_match('/^[0-9a-f]{32}$/', $token) === 1
+            && hash_equals(self::returnToken($orderId, $key), $token);
+    }
+
+    /**
+     * TRUE when the order belongs to the visitor: the signed-in user of the order, or an order
+     * placed in this session (orders started before the return token have no token).
+     */
+    public static function isOrderOfCurrentCustomer($order)
+    {
+        global $USER;
+
+        if (!is_object($order)) {
+            return false;
         }
-        $row = $connection->query('SELECT `hits` FROM `payneteasy_request_limit` WHERE `address`=\''.$address.'\'')->fetch();
+        $userId = (int)$order->getUserId();
+        if ($userId > 0 && is_object($USER) && $USER->IsAuthorized() && (int)$USER->GetID() === $userId) {
+            return true;
+        }
+        // Orders placed in this session (the Bitrix checkout keeps their ids there)
+        $placed = (isset($_SESSION['SALE_ORDER_ID']) && is_array($_SESSION['SALE_ORDER_ID'])) ? $_SESSION['SALE_ORDER_ID'] : [];
 
-        return $row && (int)$row['hits'] <= self::REQUEST_LIMIT;
+        return in_array((int)$order->getId(), array_map('intval', $placed), true);
+    }
+
+    /**
+     * Takes the window of a key (an order for customer requests, a signed notification): FALSE
+     * when the key was taken less than STATUS_WINDOW_MS ago, or when the window can not be read
+     * in time. When the table can not be used the request is not limited.
+     */
+    public static function claimWindow($key)
+    {
+        // Once the table could not be used in this request, the request is not limited
+        static $usable = true;
+        if (!$usable) {
+            return true;
+        }
+
+        $hash = sha1((string)$key);
+        // The read and the write of the window are made under a lock of the key
+        $lockName = 'payneteasy_w_'.substr($hash, 0, 24);
+        if (!self::getNamedLock($lockName, 2)) {
+            return false;
+        }
+
+        try {
+            // The table is created by upgradeSchema()
+            self::ensurePaymentsTable();
+            $connection = \Bitrix\Main\Application::getConnection();
+            $now = (int)floor(microtime(true) * 1000);
+            $row = $connection->query('SELECT `asked` FROM `payneteasy_status_window` WHERE `wkey`=\''.$hash.'\'')->fetch();
+            $last = $row ? (int)$row['asked'] : 0;
+            if ($last > 0 && $now >= $last && $now - $last < self::STATUS_WINDOW_MS) {
+                return false;
+            }
+            $connection->query('REPLACE INTO `payneteasy_status_window` (`wkey`, `asked`) VALUES (\''.$hash.'\', '.$now.')');
+            // Old windows are removed now and then
+            if (mt_rand(1, 100) === 1) {
+                $connection->query('DELETE FROM `payneteasy_status_window` WHERE `asked` < '.($now - 3600000));
+            }
+        } catch (\Throwable $e) {
+            $usable = false;
+            self::$logger = PaynetEasyLogger::getInstance();
+            self::$logger->error('PaynetEasy: the status window is not available, the request is not limited: ' . $e->getMessage());
+        } finally {
+            self::releaseNamedLock($lockName);
+        }
+
+        return true;
+    }
+
+    /**
+     * TRUE when showing the payment of the order would ask the gateway: an attempt with a gateway
+     * id whose status is not a stored decline, or a card sale without an answer that is looked up
+     * by the order number. TRUE also when the check itself fails.
+     */
+    public static function needsStatusRequest($orderId, $paymentId = null, $legacyRows = true)
+    {
+        if (!ctype_digit((string)$orderId) || (int)$orderId <= 0) {
+            return false;
+        }
+        try {
+            self::ensurePaymentsTable();
+
+            return (bool)\Bitrix\Main\Application::getConnection()->query(
+                'SELECT `id` FROM `payneteasy_payments` WHERE '.self::getAttemptsCondition($orderId, $paymentId, $legacyRows)
+                .' AND ((`paynet_order_id`>0 AND (`final_status` IS NULL OR `final_status` NOT IN (\''.implode('\', \'', self::FINAL_DECLINED).'\')))'
+                .' OR (`paynet_order_id`=0 AND (`final_status` IS NULL OR `final_status` NOT IN (\'expired\', \''.self::MARK_HELD.'\')))) LIMIT 1'
+            )->fetch();
+        } catch (\Throwable $e) {
+            return true;
+        }
     }
 
     /**
@@ -1825,8 +1916,22 @@ class PaynetHandler
      */
     public static function lockOrder($orderId, $timeout = 30)
     {
+        return self::getNamedLock('payneteasy_order_'.(int)$orderId, $timeout);
+    }
+
+    public static function unlockOrder($orderId)
+    {
+        return self::releaseNamedLock('payneteasy_order_'.(int)$orderId);
+    }
+
+    /**
+     * A MySQL named lock of this database.
+     *
+     * @return bool FALSE if another request still holds the lock after the timeout.
+     */
+    private static function getNamedLock($name, $timeout)
+    {
         $connection = \Bitrix\Main\Application::getConnection();
-        $name = 'payneteasy_order_'.(int)$orderId;
 
         if (method_exists($connection, 'lock')) {
             return (bool)$connection->lock($name, (int)$timeout);
@@ -1839,10 +1944,9 @@ class PaynetHandler
         return $row && (string)$row['L'] === '1';
     }
 
-    public static function unlockOrder($orderId)
+    private static function releaseNamedLock($name)
     {
         $connection = \Bitrix\Main\Application::getConnection();
-        $name = 'payneteasy_order_'.(int)$orderId;
 
         if (method_exists($connection, 'unlock')) {
             return (bool)$connection->unlock($name);
@@ -1946,6 +2050,8 @@ class PaynetHandler
             return strpos($code, 'PAYNETEASY_CARD') !== false;
         }
         if ($name === 'payneteasy_return.php') {
+            // A copy that does not pass the return token on is still used: it keeps the session
+            // cookie, and the signed return gets the token on the way to the result page
             return strpos($code, "'PAYNET_RETURN'") !== false;
         }
 

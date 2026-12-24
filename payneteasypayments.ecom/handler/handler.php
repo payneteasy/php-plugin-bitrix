@@ -76,17 +76,24 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
 
         $this->setPayneteasyLogger();
 
-        if (empty($this->params['PAYNET_LOGIN']) || empty($this->params['PAYNET_CONTROL_KEY']) || empty($this->params['PAYNET_ENDPOINT_ID'])) {
-            $this->logger->error('Module not configured');
-            require __DIR__ . '/configure.php';
-        }
-
         $orderId = $payment->getOrderId();
 
         $contextRequest = Context::getCurrent()->getRequest();
 
         // Return from the payment form: show the payment result in the site layout
         $isResultPage = $contextRequest->getQuery('PAYNET_RESULT') === '1';
+
+        // The result page is only for the customer of the order: anyone else goes to the home
+        // page, whatever the order and its payment are, and nothing is asked or written
+        if ($isResultPage && !$this->isCustomerRequest($this->order, $orderId)) {
+            $this->logger->debug("Order {$orderId}: the result page was asked for by someone who is not the customer of the order");
+            self::answerOutsider(false);
+        }
+
+        if (empty($this->params['PAYNET_LOGIN']) || empty($this->params['PAYNET_CONTROL_KEY']) || empty($this->params['PAYNET_ENDPOINT_ID'])) {
+            $this->logger->error('Module not configured');
+            require __DIR__ . '/configure.php';
+        }
 
         if ($payment->isPaid()) {
             // Paid: show the status, do not start another payment
@@ -137,6 +144,19 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
         // text reaches the page, the details go to the log
         $failure = false;
         if ($this->params['PAYNET_PAYMENT_METHOD'] == 'form') {
+            // The result page asks the gateway about the order at most once in the window: within
+            // it the payment is shown as being processed, without a request to the gateway
+            if ($isResultPage
+                && PaynetHandler::needsStatusRequest($orderId, $payment->getId(), $this->useLegacyAttempts($payment))
+                && !PaynetHandler::claimWindow('o:' . (int)$orderId)) {
+                $this->setExtraParams([
+                    'ERROR' => 'PROCESSING',
+                    'NOTICE' => 'PROCESSING',
+                    'ORDER_ID' => $orderId,
+                    'WINDOW' => $isResultPage,
+                ]);
+                return $this->showTemplate($payment, "template");
+            }
             // Two views of the block at the same time must not create two forms
             if (!PaynetHandler::lockOrder($orderId)) {
                 $this->logger->error("Order {$orderId}: another request is processing the order, no payment form made");
@@ -214,6 +234,17 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
                 }
                 if (PaynetHandler::hasUnknownAttempt($orderId, $payment->getId(), $legacyAttempts)
                     || PaynetHandler::hasOpenAttempt($orderId, $payment->getId(), $legacyAttempts)) {
+                    // The result page asks the gateway about the order at most once in the window:
+                    // within it the payment is shown as being processed
+                    if ($isResultPage && !PaynetHandler::claimWindow('o:' . (int)$orderId)) {
+                        $this->setExtraParams([
+                            'ERROR' => 'PROCESSING',
+                            'NOTICE' => 'PROCESSING',
+                            'ORDER_ID' => $orderId,
+                            'WINDOW' => $isResultPage,
+                        ]);
+                        return $this->showTemplate($payment, "template");
+                    }
                     $prior = PaynetHandler::STATUS_UNKNOWN;
                     $applied = '';
                     $paidNow = false;
@@ -278,7 +309,8 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
                     return $this->showTemplate($payment, "template");
                 }
                 // The card form names the payment: an order may have several payments
-                $formQuery = '?ORDER_ID='.(int)$orderId.'&PAYNET_PAYMENT='.(int)$payment->getId();
+                $formQuery = '?ORDER_ID='.(int)$orderId.'&PAYNET_PAYMENT='.(int)$payment->getId()
+                    .'&rt='.PaynetHandler::returnToken($orderId, (string)($this->params['PAYNET_CONTROL_KEY'] ?? ''));
                 $protocol = 'https';
                 $host = \Paynet\Pay\PaynetHandler::getSiteHost();
                 // The form goes to the module's own script in /bitrix/tools/: it takes the
@@ -355,6 +387,11 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
         $flag = $request->get('PAYNET_CALLBACK');
         $flagged = is_scalar($flag) && (string)$flag === '1';
 
+        // The kind of the request is found before the order is locked, the gateway is asked or
+        // anything is written: a request signed by the gateway; the customer of the order (the
+        // return token of the order, or the order of the signed-in user or of this session);
+        // anyone else. The order is only read here (the Bitrix core has read it already to
+        // find this payment system).
         try {
             $shopOrderId = self::getRequestOrderId($request);
             $order = $shopOrderId > 0 ? Order::load($shopOrderId) : null;
@@ -363,28 +400,26 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
                 $this->params = $this->getPaymentParams($payment);
             }
             $signed = $payment !== null && PaynetHandler::isSignedCallback($this->params, $shopOrderId, $request);
+            // A request with the notification flag but without the gateway signature is not from
+            // the gateway (the customer return never carries the flag)
+            $owner = !$signed && !$flagged && $payment !== null
+                && (PaynetHandler::isReturnTokenValid($shopOrderId, $request->get('rt'), (string)($this->params['PAYNET_CONTROL_KEY'] ?? ''))
+                    || PaynetHandler::isOrderOfCurrentCustomer($order));
         } catch (\Throwable $e) {
             $this->logger->error('The result request was not read: ' . $e->getMessage());
             // A gateway notification is sent again; the customer gets no error page
             if ($flagged) {
                 self::answerCallback(503);
             }
-            return false;
+            self::answerOutsider(false);
         }
 
-        if ($payment === null) {
-            // Not a payment of this module: a notification about it is not valid
-            if ($flagged) {
-                self::answerCallback(400);
-            }
-            return false;
-        }
-
-        // A request with the notification flag but without the gateway signature is not
-        // from the gateway (the customer return never carries the flag)
-        if ($flagged && !$signed) {
-            $this->logger->error("Order {$shopOrderId}: a notification without a valid signature, ignored");
-            self::answerCallback(400);
+        if (!$signed && !$owner) {
+            // Anyone else gets the same answer for any order number: nothing is locked, asked or
+            // written (a payment of another module, a notification without a valid signature,
+            // an address without the return token of the order)
+            $this->logger->debug("Order {$shopOrderId}: a result request that is not signed and not from the customer of the order, not processed");
+            self::answerOutsider($flagged);
         }
 
         // A notification signed by the gateway is answered with an HTTP code, not a page:
@@ -398,6 +433,23 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
             && strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? '')) === 'GET'
             && empty($_COOKIE);
         $isCallback = $signed && ($flagged || $legacyCallback);
+
+        // A signed notification is not limited by the window of the order, but the same
+        // notification (the same signature) is processed at most once in the window: a repeat
+        // is asked to come later
+        if ($isCallback) {
+            $control = $request->get('control');
+            try {
+                $fresh = PaynetHandler::claimWindow('n:' . strtolower(trim(is_scalar($control) ? (string)$control : '')));
+            } catch (\Throwable $e) {
+                $this->logger->error("Order {$shopOrderId}: the notification window was not checked: " . $e->getMessage());
+                $fresh = true;
+            }
+            if (!$fresh) {
+                $this->logger->debug("Order {$shopOrderId}: the same notification was processed a moment ago, the gateway is asked to repeat it");
+                self::answerCallback(503, 3);
+            }
+        }
 
         // A notification is applied to the Bitrix payment its attempt belongs to (the payment id
         // stored with the attempt). An attempt stored without a payment id (earlier versions) is
@@ -434,7 +486,8 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
             // (a real page of the shop, it does not depend on the URL rewrite settings)
             $successUrl = '/personal/order/payment/?ORDER_ID='.(int)$shopOrderId
                 .'&PAYMENT_ID='.urlencode((string)$payment->getField('ACCOUNT_NUMBER'))
-                .'&PAYNET_RESULT=1';
+                .'&PAYNET_RESULT=1'
+                .'&rt='.PaynetHandler::returnToken($shopOrderId, (string)($this->params['PAYNET_CONTROL_KEY'] ?? ''));
             $failUrl = $successUrl;
 
             $protocol = PaynetHandler::getSiteScheme();
@@ -449,18 +502,37 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
             return false;
         }
 
-        // Anyone can open this address: a request that is not a signed gateway
-        // notification asks the gateway only within a limit per client address
-        try {
-            $mayAsk = $signed || PaynetHandler::mayAskGateway();
-        } catch (\Throwable $e) {
-            $this->logger->error("Order {$shopOrderId}: the request limit check failed: " . $e->getMessage());
-            $mayAsk = $signed;
-        }
-        if (!$mayAsk) {
-            $this->logger->error("Order {$shopOrderId}: too many requests from the client address, the gateway is not asked");
-            LocalRedirect($failUrl, true);
-            return false;
+        // The customer of the order (the return token or the session) asks the gateway about the
+        // order at most once in the window: within it the result page shows the order as it is,
+        // without a request to the gateway. A card sent by the signed-in customer of the order is
+        // always processed and does not take the window (the return after 3-D Secure may come
+        // within it); a new sale is guarded by the attempts of the payment. A customer return
+        // signed by the gateway is always processed too (its status is applied only here): only
+        // the same signed return repeated within the window is not.
+        if (!$isCallback) {
+            try {
+                $cardRequest = ($this->params['PAYNET_PAYMENT_METHOD'] ?? '') == 'direct'
+                    && count(PaynetHandler::getSubmittedCard()) === count(PaynetHandler::CARD_FIELDS)
+                    && PaynetHandler::isOrderOwnerRequest($order);
+                if ($cardRequest) {
+                    $mayAsk = true;
+                } elseif ($signed) {
+                    $control = $request->get('control');
+                    $mayAsk = PaynetHandler::claimWindow('r:' . strtolower(trim(is_scalar($control) ? (string)$control : '')));
+                } else {
+                    $mayAsk = PaynetHandler::claimWindow('o:' . (int)$shopOrderId);
+                }
+            } catch (\Throwable $e) {
+                $this->logger->error("Order {$shopOrderId}: the status window was not checked: " . $e->getMessage());
+                $mayAsk = true;
+            }
+            if (!$mayAsk) {
+                $this->logger->debug("Order {$shopOrderId}: the gateway was asked about the order (or this signed return was processed) a moment ago, the order is shown as it is");
+                // No notice in the address: the result page applies the window itself and shows
+                // the payment as being processed only while the window is taken
+                LocalRedirect($successUrl, true);
+                return false;
+            }
         }
 
         // The customer return and the gateway callback come at the same time:
@@ -1278,18 +1350,48 @@ class payneteasypaymentsHandler extends ServiceHandler implements IRefund
      * 200: processed; 503: not processed, the gateway sends it again;
      * 400: not a valid notification of the order.
      *
+     * @param int $retryAfter Seconds for the Retry-After header of a 503 answer
      * @return never
      */
-    private static function answerCallback(int $code)
+    private static function answerCallback(int $code, int $retryAfter = 60)
     {
         http_response_code($code);
         header('Content-Type: text/plain; charset=utf-8');
         header('Cache-Control: no-store');
         if ($code === 503) {
-            header('Retry-After: 60');
+            header('Retry-After: ' . max(1, $retryAfter));
         }
         echo $code === 200 ? 'OK' : ($code === 503 ? 'RETRY' : 'BAD REQUEST');
         die();
+    }
+
+    /**
+     * The answer to a result request of anyone else (no valid gateway signature, no valid return
+     * token, not the customer of the order): the same for any order number, given without
+     * locking the order, asking the gateway or writing anything. A notification gets 400, a
+     * browser goes to the home page of the site.
+     *
+     * @return never
+     */
+    private static function answerOutsider(bool $notification)
+    {
+        if ($notification) {
+            self::answerCallback(400);
+        }
+        LocalRedirect(defined('SITE_DIR') ? SITE_DIR : '/', true);
+        die();
+    }
+
+    /**
+     * TRUE when this request comes from the customer of the order: the return token of the order
+     * in the address, or the order of the signed-in user or of this session.
+     */
+    private function isCustomerRequest($order, $orderId): bool
+    {
+        $token = Context::getCurrent()->getRequest()->get('rt');
+
+        return PaynetHandler::isReturnTokenValid($orderId, $token, (string)($this->params['PAYNET_CONTROL_KEY'] ?? ''))
+            || PaynetHandler::isOrderOfCurrentCustomer($order);
     }
 
     private function checkPayGatewayAnswer($orderStatus, $orderId)
